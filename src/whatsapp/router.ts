@@ -4,7 +4,7 @@ import { type WAMessage, type WASocket, normalizeMessageContent } from 'baileys'
 import type { Store } from '../db/store.js'
 import type { PollOption } from '../engine/poll.js'
 import type { Bot, Logger } from '../engine/session.js'
-import { isGroupJid, norm } from './identity.js'
+import { isGroupJid, norm, userpart } from './identity.js'
 import type { MessageStore } from './messageStore.js'
 import type { BaileysMessenger } from './messenger.js'
 import { decryptPollSelections } from './polls.js'
@@ -21,6 +21,17 @@ export function registerHandlers(sock: WASocket, deps: RouterDeps): void {
   const { bot, store, messages, messenger, logger } = deps
 
   const selfJid = (): string => norm(sock.user?.lid) ?? norm(sock.user?.id) ?? ''
+
+  // Group chats are the real surface; the self-chat ("message yourself") is
+  // accepted too as a solo test surface (lock still needs 4 real players).
+  const isBotChat = (jid: string | null | undefined): boolean => {
+    if (isGroupJid(jid)) return true
+    if (!jid) return false
+    const self = new Set(
+      [norm(sock.user?.id), norm(sock.user?.lid)].filter(Boolean).map((j) => userpart(j)),
+    )
+    return self.has(userpart(jid))
+  }
 
   sock.ev.on('messages.upsert', async ({ messages: batch, type }) => {
     messages.remember(batch)
@@ -39,7 +50,7 @@ export function registerHandlers(sock: WASocket, deps: RouterDeps): void {
 
   async function handleUpsert(m: WAMessage): Promise<void> {
     const groupJid = m.key.remoteJid
-    if (!isGroupJid(groupJid) || !m.message) return
+    if (!isBotChat(groupJid) || !m.message) return
     // Skip what this process itself sent. The owner's phone also produces
     // fromMe messages — those MUST be processed (the owner is a player).
     if (m.key.id && messenger.sentIds.has(m.key.id)) return
@@ -99,7 +110,7 @@ export function registerHandlers(sock: WASocket, deps: RouterDeps): void {
   sock.ev.on('messages.reaction', async (events) => {
     for (const { key, reaction } of events) {
       try {
-        if (!isGroupJid(key.remoteJid) || !key.id) continue
+        if (!isBotChat(key.remoteJid) || !key.id) continue
         const reactorJid =
           reaction.key?.participant ??
           (reaction.key?.fromMe ? selfJid() : null) ??

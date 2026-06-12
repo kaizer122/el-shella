@@ -43,16 +43,20 @@ dans l'ordre suivant (HANDOVER étapes 3-4) :
    `🎯 REACTION` avec le bon auteur et le bon emoji (retrait = `(removed)`).
    ⚠️ Si une ligne `reactionMessage arrived via upsert` apparaît, le routeur doit être
    ajusté — le signaler avant de continuer.
-3. **Rallye complet** dans un groupe de test — `!catan ce soir 20h @chez Sami` :
+3. **Smoke test solo** — dans la discussion avec soi-même (« Message yourself ») :
+   `!catan ce soir 20h` doit déclencher l'annonce, ✅ doit mettre le compteur à 2/4,
+   `!catan aide` / `!catan annuler` doivent répondre. (Le verrouillage à 4 et le nudge
+   nécessitent un vrai groupe — une seule réaction par personne.)
+4. **Rallye complet** dans un groupe de test — `!catan ce soir 20h @chez Sami` :
    l'annonce part, le compteur se met à jour à chaque ✅/❌ (le créateur compte déjà
    pour 1), verrouillage à 4 ✅ avec mentions, rappel à −10 min. Tester aussi
    `!catan changer 21h` (votes remis à zéro, re-✅ sur le NOUVEAU message) et
    `!catan annuler`.
-4. **Sondage complet** — `!catan enligne sondage` (ou avec créneaux : `mar20h mer21h`) :
+5. **Sondage complet** — `!catan enligne sondage` (ou avec créneaux : `mar20h mer21h`) :
    le sondage natif part, chaque vote tapé apparaît dans les logs (`poll vote`),
    à l'échéance le gagnant est annoncé avec le lien colonist.io, rappel à −10 min.
    Vérifier qu'un vote décoché est bien retiré.
-5. **Relecture du français** — tout le texte est un brouillon dans
+6. **Relecture du français** — tout le texte est un brouillon dans
    [`src/strings.fr.ts`](src/strings.fr.ts) ; la darija surtout (`m3a 12` = minuit ?)
    est à valider par un natif.
 
