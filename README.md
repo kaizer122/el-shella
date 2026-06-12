@@ -44,9 +44,10 @@ dans l'ordre suivant (HANDOVER étapes 3-4) :
    ⚠️ Si une ligne `reactionMessage arrived via upsert` apparaît, le routeur doit être
    ajusté — le signaler avant de continuer.
 3. **Smoke test solo** — dans la discussion avec soi-même (« Message yourself ») :
-   `!catan ce soir 20h` doit déclencher l'annonce, ✅ doit mettre le compteur à 2/4,
-   `!catan aide` / `!catan annuler` doivent répondre. (Le verrouillage à 4 et le nudge
-   nécessitent un vrai groupe — une seule réaction par personne.)
+   `!catan ce soir 20h` doit déclencher l'annonce (compteur 1/4 : le créateur compte).
+   Réagir ❌ doit faire passer le compteur à 0/4 (édition du message), ✅ le remonte
+   à 1/4. `!catan aide` / `!catan annuler` doivent répondre. (Le verrouillage à 4 et
+   le nudge nécessitent un vrai groupe — une seule réaction par personne.)
 4. **Rallye complet** dans un groupe de test — `!catan ce soir 20h @chez Sami` :
    l'annonce part, le compteur se met à jour à chaque ✅/❌ (le créateur compte déjà
    pour 1), verrouillage à 4 ✅ avec mentions, rappel à −10 min. Tester aussi
