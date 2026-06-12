@@ -1,0 +1,12 @@
+# Dependencies
+node_modules/
+
+# WhatsApp / Baileys session credentials — NEVER commit
+spike/auth/
+**/auth/
+*.env
+.env*
+
+# Logs & OS
+*.log
+.DS_Store

@@ -1,0 +1,15 @@
+{
+  "name": "el-shella-poll-spike",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "description": "Throwaway spike: prove Baileys can send a multi-answer WhatsApp poll and read back decrypted votes.",
+  "scripts": {
+    "start": "node poll-spike.js"
+  },
+  "dependencies": {
+    "baileys": "7.0.0-rc13",
+    "pino": "^9.5.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}
