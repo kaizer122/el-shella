@@ -10,3 +10,8 @@ spike/auth/
 # Logs & OS
 *.log
 .DS_Store
+
+# SQLite state
+*.db
+*.db-wal
+*.db-shm

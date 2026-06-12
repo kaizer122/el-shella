@@ -1,0 +1,36 @@
+{
+  "name": "el-shella",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "WhatsApp bot that rallies El-Shella to Catan games (local & colonist.io).",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env --import tsx src/index.ts",
+    "spike:reactions": "node --env-file-if-exists=.env --import tsx scripts/reaction-spike.ts",
+    "test": "node --import tsx --test \"src/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check src scripts",
+    "format": "biome format --write src scripts"
+  },
+  "dependencies": {
+    "baileys": "7.0.0-rc13",
+    "better-sqlite3": "^12.2.0",
+    "chrono-node": "^2.8.0",
+    "countries-and-timezones": "^3.7.2",
+    "libphonenumber-js": "^1.11.0",
+    "pino": "^9.5.0",
+    "qrcode-terminal": "^0.12.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.10.0",
+    "@types/qrcode-terminal": "^0.12.2",
+    "pino-pretty": "^13.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}
