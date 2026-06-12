@@ -10,7 +10,8 @@ export const STR = {
   // ── Rally ────────────────────────────────────────────────────────────────
   rallyCreated: (time: string, venue: string | null, online: boolean) =>
     `🎲 *Catan${online ? ' en ligne' : ''}* ${time}${venue ? ` @ ${venue}` : ''}\n` +
-    `Réagis ✅ si t'es chaud, ❌ sinon. On lance dès ${QUORUM} joueurs !` +
+    `Réagis ✅ si t'es chaud, ❌ sinon.` +
+    `\n\nIl nous faut au moins ${QUORUM} joueurs !` +
     (online ? '\n🌐 Le lien colonist.io arrive quand la partie est confirmée.' : ''),
 
   rallyTally: (count: number, names: string[]) =>
