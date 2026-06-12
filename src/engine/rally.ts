@@ -7,14 +7,15 @@ export type RallyAction = 'in' | 'out' | 'retract'
 /**
  * Map a reaction emoji to a rally action. Reaction REMOVAL arrives as a
  * falsy text (Baileys `messages.reaction`), which retracts the vote.
- * Only ✅/❌ count (SPEC §3); other emojis are ignored (null).
+ * Only ✅/❌ count as votes (SPEC §3) — but WhatsApp replaces a user's
+ * previous reaction, so ANY other emoji means their ✅/❌ is gone: retract.
  */
-export function emojiToRallyAction(text: string | null | undefined): RallyAction | null {
+export function emojiToRallyAction(text: string | null | undefined): RallyAction {
   if (!text) return 'retract'
   const emoji = text.replace(/️/g, '')
   if (emoji === '✅') return 'in'
   if (emoji === '❌') return 'out'
-  return null
+  return 'retract'
 }
 
 export interface RallyTally {

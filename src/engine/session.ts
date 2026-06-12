@@ -6,7 +6,7 @@ import { parseCommand } from '../commands/parse.js'
 import { CONFIG } from '../config.js'
 import type { JobRow, SessionRow, Store } from '../db/store.js'
 import { STR, sessionDesc } from '../strings.fr.js'
-import { formatClock, formatGameTime, slotLabel } from './format.js'
+import { formatClock, formatDeadline, formatGameTime, slotLabel } from './format.js'
 import { lobbyUrl, newLobbyId } from './lobby.js'
 import { type PollOption, pollResult } from './poll.js'
 import { emojiToRallyAction, hasQuorum, rallyTally } from './rally.js'
@@ -75,6 +75,9 @@ export interface IncomingPollVote {
 const userpart = (jid: string): string => jid.split('@')[0]?.split(':')[0] ?? jid
 const mentionTag = (jid: string): string => `@${userpart(jid)}`
 
+/** Jobs for games this far in the past are dropped quietly (restart catch-up). */
+const STALE_GAME_GRACE_MS = 15 * 60_000
+
 export class Bot {
   private store: Store
   private messenger: Messenger
@@ -135,14 +138,19 @@ export class Bot {
   }
 
   async handleReaction(r: IncomingReaction): Promise<void> {
-    const session = this.store.sessionByMessageId(r.targetMessageId)
+    // Any-message lookup: the announcement, a fallback tally message, or a
+    // reschedule ping are all valid vote targets.
+    const session = this.store.sessionByAnyMessageId(r.targetMessageId)
     if (!session || session.mode !== 'rally') return
     if (session.status !== 'open' && session.status !== 'locked') return
     const action = emojiToRallyAction(r.emoji)
-    if (!action) return
 
-    if (action === 'retract') this.store.deleteVote(session.id, r.reactorJid)
-    else this.store.setVote(session.id, r.reactorJid, action, this.now().getTime())
+    if (action === 'retract') {
+      const removed = this.store.deleteVote(session.id, r.reactorJid)
+      if (!removed) return // e.g. 😂 from someone who never voted — nothing changed
+    } else {
+      this.store.setVote(session.id, r.reactorJid, action, this.now().getTime())
+    }
 
     if (session.status !== 'open') return // late joiners on a locked game: recorded, silently
     const { ins } = rallyTally(this.store.votes(session.id))
@@ -155,7 +163,10 @@ export class Bot {
 
   async handlePollVote(v: IncomingPollVote): Promise<void> {
     const session = this.store.sessionByMessageId(v.messageId)
-    if (!session || session.mode !== 'poll' || session.status !== 'open') return
+    if (!session || session.mode !== 'poll') return
+    // 'locked' still records silently: latecomers tapping the winning slot
+    // are welcome (SPEC §4) and must get the pregame ping.
+    if (session.status !== 'open' && session.status !== 'locked') return
     if (v.selectedLabels.length === 0) {
       this.store.deleteVote(session.id, v.voterJid)
     } else {
@@ -168,17 +179,27 @@ export class Bot {
     }
   }
 
+  private ticking = false
+
   /** Scheduler pulse: run everything that is due (SPEC §12). */
   async tick(): Promise<void> {
-    const due = this.store.dueJobs(this.now().getTime())
-    for (const job of due) {
-      // Complete first: a failing reminder must not retry-spam the group.
-      this.store.completeJob(job.id)
-      try {
-        await this.runJob(job)
-      } catch (err) {
-        this.log.error({ err, job }, 'job failed')
+    // Re-entrancy guard: a tick stalled in a slow send must not let the next
+    // interval re-pick (and double-fire) the jobs it has not completed yet.
+    if (this.ticking) return
+    this.ticking = true
+    try {
+      const due = this.store.dueJobs(this.now().getTime())
+      for (const job of due) {
+        // Complete first: a failing reminder must not retry-spam the group.
+        this.store.completeJob(job.id)
+        try {
+          await this.runJob(job)
+        } catch (err) {
+          this.log.error({ err, job }, 'job failed')
+        }
       }
+    } finally {
+      this.ticking = false
     }
   }
 
@@ -222,7 +243,7 @@ export class Bot {
     if (timings.nudgeAt) this.store.addJob(session.id, 'nudge', timings.nudgeAt.getTime())
 
     const text = this.rallyText(parsed.date, venue, online, [msg.senderJid])
-    const messageId = await this.messenger.sendText(msg.groupJid, text)
+    const messageId = await this.messenger.sendText(msg.groupJid, text, [msg.senderJid])
     if (messageId) this.store.updateSession(session.id, { messageId })
   }
 
@@ -232,7 +253,7 @@ export class Bot {
       venue,
       online,
     )
-    return `${created}\n\n${STR.rallyTally(ins.length, ins.map(userpart))}`
+    return `${created}\n\n${STR.rallyTally(ins.length, ins.map(mentionTag))}`
   }
 
   /** Live tally (SPEC §3): edit the announcement; if the edit window has
@@ -242,12 +263,15 @@ export class Bot {
     if (!fresh) return
     const editTarget = fresh.tallyMessageId ?? fresh.messageId
     const text = fresh.tallyMessageId
-      ? STR.rallyTally(ins.length, ins.map(userpart))
+      ? STR.rallyTally(ins.length, ins.map(mentionTag))
       : this.rallyText(new Date(fresh.gameAt ?? 0), fresh.venue, fresh.gameType === 'online', ins)
-    if (editTarget && (await this.messenger.editText(fresh.groupJid, editTarget, text))) return
+    if (editTarget && (await this.messenger.editText(fresh.groupJid, editTarget, text, ins))) {
+      return
+    }
     const sentId = await this.messenger.sendText(
       fresh.groupJid,
-      STR.rallyTally(ins.length, ins.map(userpart)),
+      STR.rallyTally(ins.length, ins.map(mentionTag)),
+      ins,
     )
     if (sentId) this.store.updateSession(session.id, { tallyMessageId: sentId })
   }
@@ -302,6 +326,13 @@ export class Bot {
       await this.messenger.sendText(msg.groupJid, STR.badTime())
       return
     }
+    if (slots.length === 1) {
+      // WhatsApp polls need 2–12 options; a single time is just a rally.
+      const onlySlot = slots[0]
+      const example = slotTokens[0] ?? (onlySlot ? formatClock(onlySlot, this.defaultTz) : '20h')
+      await this.messenger.sendText(msg.groupJid, STR.singleSlotPoll(example))
+      return
+    }
     if (slots.length > CONFIG.maxPollOptions) {
       await this.messenger.sendText(msg.groupJid, STR.tooManySlots(CONFIG.maxPollOptions))
       return
@@ -332,6 +363,9 @@ export class Bot {
     if (!sent) {
       this.log.error({ groupJid: msg.groupJid }, 'poll send failed')
       this.store.updateSession(session.id, { status: 'cancelled' })
+      // The previous session was already replaced — never leave the group
+      // silently sessionless (SPEC §7).
+      await this.messenger.sendText(msg.groupJid, STR.pollSendFailed())
       return
     }
     this.store.updateSession(session.id, {
@@ -346,7 +380,7 @@ export class Bot {
     this.store.addJob(session.id, 'deadline', deadline.getTime())
     await this.messenger.sendText(
       msg.groupJid,
-      STR.pollCreated(formatGameTime(deadline, this.defaultTz, now), online),
+      STR.pollCreated(formatDeadline(deadline, this.defaultTz, now), online),
     )
   }
 
@@ -355,6 +389,15 @@ export class Bot {
   private async runJob(job: JobRow): Promise<void> {
     const session = this.store.getSession(job.sessionId)
     if (!session) return
+    // Downtime guard: never send zombie announcements ("c'est dans 10
+    // minutes !") for games whose time is already well past.
+    if (session.gameAt !== null && session.gameAt < this.now().getTime() - STALE_GAME_GRACE_MS) {
+      if (session.status === 'open') {
+        this.store.cancelJobs(session.id)
+        this.store.updateSession(session.id, { status: 'closed' })
+      }
+      return
+    }
     switch (job.type) {
       case 'deadline':
         if (session.status !== 'open') return
@@ -431,9 +474,11 @@ export class Bot {
     const votes = this.store.votes(session.id)
     const { ins } = rallyTally(votes)
     if (hasQuorum(ins.length)) return
-    const responded = new Set(votes.map((v) => v.voter))
+    // Compare on userparts: the same human can surface with/without a device
+    // suffix or in different jid forms between reactions and group metadata.
+    const responded = new Set(votes.map((v) => userpart(v.voter)))
     const members = await this.messenger.groupMemberJids(session.groupJid)
-    const silent = members.filter((m) => !responded.has(m))
+    const silent = members.filter((m) => !responded.has(userpart(m)))
     const deadline = new Date(session.gameAt - CONFIG.deadlineBeforeGameMs)
     await this.messenger.sendText(
       session.groupJid,
@@ -491,7 +536,9 @@ export class Bot {
       await this.messenger.sendText(msg.groupJid, STR.changerNoSession())
       return
     }
-    if (session.mode === 'poll') {
+    // An OPEN poll has its slots inside the vote — changer makes no sense.
+    // A LOCKED poll is just a confirmed game: reschedule it like a rally.
+    if (session.mode === 'poll' && session.status === 'open') {
       await this.messenger.sendText(msg.groupJid, STR.changerOnPoll())
       return
     }
@@ -507,12 +554,16 @@ export class Bot {
       return
     }
 
-    const previousIns = rallyTally(this.store.votes(session.id)).ins
+    const previousIns =
+      session.mode === 'poll'
+        ? (this.pollWinnerVoters(session) ?? [])
+        : rallyTally(this.store.votes(session.id)).ins
     this.store.clearVotes(session.id)
     this.store.cancelJobs(session.id)
     const count = session.rescheduleCount + 1
     this.store.updateSession(session.id, {
       status: 'open',
+      mode: 'rally', // re-confirmation happens via ✅ reactions from here on
       gameAt: parsed.date.getTime(),
       rescheduleCount: count,
       tallyMessageId: null,
@@ -521,7 +572,9 @@ export class Bot {
     this.store.addJob(session.id, 'deadline', timings.deadlineAt.getTime())
     if (timings.nudgeAt) this.store.addJob(session.id, 'nudge', timings.nudgeAt.getTime())
 
-    await this.messenger.sendText(
+    // The reschedule ping becomes the vote target: reacting ✅ to the message
+    // that tagged you must count (SPEC §6 re-confirm).
+    const pingId = await this.messenger.sendText(
       msg.groupJid,
       STR.rescheduled(
         formatGameTime(parsed.date, this.defaultTz, now),
@@ -529,6 +582,7 @@ export class Bot {
       ),
       previousIns,
     )
+    if (pingId) this.store.updateSession(session.id, { messageId: pingId })
     if (count >= CONFIG.suggestPollAfterReschedules) {
       await this.messenger.sendText(msg.groupJid, STR.suggestPoll())
     }
@@ -586,9 +640,11 @@ export class Bot {
 
     offered.add(msg.senderJid)
     this.rescheduleOffers.set(session.id, offered)
+    // Format in the PROPOSER's tz: the offer's copy-pasteable "!catan changer
+    // <heure>" gets re-parsed in their tz, so both must agree.
     await this.messenger.sendText(
       msg.groupJid,
-      STR.rescheduleOffer(formatGameTime(detected, this.defaultTz, now)),
+      STR.rescheduleOffer(formatGameTime(detected, tz, now)),
     )
   }
 }

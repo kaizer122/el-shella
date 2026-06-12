@@ -29,6 +29,11 @@ test('darija: m3a <n> w nos adds the half hour', () => {
   assert.equal(normalizeDarija('m3a 8 w nos'), 'à 20h30')
 })
 
+test('darija: m3a 12 means midnight, not noon', () => {
+  // ⚠️ judgment call pending native-speaker review
+  assert.equal(normalizeDarija('m3a 12'), 'à 0h')
+})
+
 // ── parseTimeExpression ──────────────────────────────────────────────────────
 
 test('parses explicit French datetime', () => {
@@ -57,6 +62,28 @@ test('honors explicit French meridiem suffixes', () => {
 test('parses weekday names', () => {
   // samedi = tomorrow, 2026-06-13; 15:00 Tunis = 14:00Z
   assert.equal(iso(parseTimeExpression('samedi 15h', opts)?.date), '2026-06-13T14:00:00.000Z')
+})
+
+test('explicit day is never shifted by the evening heuristic', () => {
+  // "demain 8h" must stay TOMORROW (8:00 or 20:00), never today 20:00
+  assert.equal(iso(parseTimeExpression('demain 8h', opts)?.date), '2026-06-13T07:00:00.000Z')
+  // "samedi 8h" must stay Saturday
+  assert.equal(iso(parseTimeExpression('samedi 8h', opts)?.date), '2026-06-13T07:00:00.000Z')
+  // "demain 9h du soir" must stay tomorrow evening, not slide back to tonight
+  assert.equal(
+    iso(parseTimeExpression('demain 9h du soir', opts)?.date),
+    '2026-06-13T20:00:00.000Z',
+  )
+})
+
+test('DST-correct across transitions for DST timezones', () => {
+  // Friday 2026-03-27, Paris is CET (+1); Sunday 2026-03-29 is CEST (+2).
+  // "dimanche 20h" must be 20:00 Paris WALL time on Sunday = 18:00Z.
+  const r = parseTimeExpression('dimanche 20h', {
+    now: new Date('2026-03-27T13:00:00Z'),
+    tz: 'Europe/Paris',
+  })
+  assert.equal(iso(r?.date), '2026-03-29T18:00:00.000Z')
 })
 
 test('parses darija expressions end-to-end', () => {
@@ -92,4 +119,11 @@ test('ignores vague time talk (bare "wa9t"/"temps" without a number)', () => {
 
 test('ignores past times', () => {
   assert.equal(detectConcreteTime('8h du matin c’était trop tôt', opts), null)
+})
+
+test('ignores relative durations ("dans 5 min" is not a proposal)', () => {
+  assert.equal(detectConcreteTime("j'arrive dans 5 min", opts), null)
+  assert.equal(detectConcreteTime('on se voit dans 2 heures', opts), null)
+  // …but an explicit clock time still detects
+  assert.equal(iso(detectConcreteTime('plutôt 21h ?', opts)), '2026-06-12T20:00:00.000Z')
 })

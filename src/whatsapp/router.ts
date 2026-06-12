@@ -1,6 +1,6 @@
 // Wires Baileys events into the engine: commands, poll votes, reactions.
 
-import type { WAMessage, WASocket } from 'baileys'
+import { type WAMessage, type WASocket, normalizeMessageContent } from 'baileys'
 import type { Store } from '../db/store.js'
 import type { PollOption } from '../engine/poll.js'
 import type { Bot, Logger } from '../engine/session.js'
@@ -17,9 +17,6 @@ export interface RouterDeps {
   logger: Logger
 }
 
-const textOf = (m: WAMessage): string =>
-  m.message?.conversation ?? m.message?.extendedTextMessage?.text ?? ''
-
 export function registerHandlers(sock: WASocket, deps: RouterDeps): void {
   const { bot, store, messages, messenger, logger } = deps
 
@@ -27,7 +24,10 @@ export function registerHandlers(sock: WASocket, deps: RouterDeps): void {
 
   sock.ev.on('messages.upsert', async ({ messages: batch, type }) => {
     messages.remember(batch)
-    if (type !== 'notify') return // ignore history replays on (re)connect
+    // 'notify' = live messages; 'append' = messages WhatsApp queued while this
+    // device was offline (messages-recv.js: node.attrs.offline → 'append').
+    // Both carry real user input — votes and commands sent during downtime.
+    if (type !== 'notify' && type !== 'append') return
     for (const m of batch) {
       try {
         await handleUpsert(m)
@@ -44,11 +44,16 @@ export function registerHandlers(sock: WASocket, deps: RouterDeps): void {
     // fromMe messages — those MUST be processed (the owner is a player).
     if (m.key.id && messenger.sentIds.has(m.key.id)) return
 
+    // Unwrap ephemeral/viewOnce/edited wrappers — groups with disappearing
+    // messages deliver everything inside ephemeralMessage.
+    const content = normalizeMessageContent(m.message)
+    if (!content) return
+
     const senderJid =
       m.key.participant ?? (m.key.fromMe ? selfJid() : null) ?? m.key.remoteJid ?? ''
 
     // Poll votes arrive via upsert as pollUpdateMessage (SPEC Appendix A).
-    const pollUpdate = m.message.pollUpdateMessage
+    const pollUpdate = content.pollUpdateMessage
     if (pollUpdate) {
       const pollMsgId = pollUpdate.pollCreationMessageKey?.id
       if (!pollMsgId) return
@@ -76,7 +81,7 @@ export function registerHandlers(sock: WASocket, deps: RouterDeps): void {
       return
     }
 
-    const text = textOf(m)
+    const text = content.conversation ?? content.extendedTextMessage?.text ?? ''
     if (!text) return
     let senderPn: string | null = null
     if (senderJid.endsWith('@lid')) {

@@ -9,7 +9,7 @@ const QUORUM = CONFIG.quorum
 export const STR = {
   // ── Rally ────────────────────────────────────────────────────────────────
   rallyCreated: (time: string, venue: string | null, online: boolean) =>
-    `🎲 *Catan ${online ? 'en ligne' : ''}* ${time}${venue ? ` @ ${venue}` : ''}\n` +
+    `🎲 *Catan${online ? ' en ligne' : ''}* ${time}${venue ? ` @ ${venue}` : ''}\n` +
     `Réagis ✅ si t'es chaud, ❌ sinon. On lance dès ${QUORUM} joueurs !` +
     (online ? '\n🌐 Le lien colonist.io arrive quand la partie est confirmée.' : ''),
 
@@ -34,7 +34,9 @@ export const STR = {
 
   rallyNudge: (time: string, missing: number, mentionTags: string[], deadline: string) =>
     `⏰ Il manque ${missing} joueur${missing > 1 ? 's' : ''} pour Catan ${time} !\n` +
-    `${mentionTags.join(' ')} — réagissez ✅ avant ${deadline} ⏳`,
+    (mentionTags.length
+      ? `${mentionTags.join(' ')} — réagissez ✅ avant ${deadline} ⏳`
+      : `Réagissez ✅ avant ${deadline} si vous changez d'avis ⏳`),
 
   pregame: (time: string, venue: string | null, mentionTags: string[], lobbyUrl: string | null) =>
     `🎲 *C'est dans 10 minutes !* Catan ${time}${venue ? ` @ ${venue}` : ''}\n` +
@@ -101,6 +103,12 @@ export const STR = {
 
   tooManySlots: (max: number) => `Trop de créneaux ! Maximum ${max} (limite WhatsApp).`,
 
+  singleSlotPoll: (example: string) =>
+    `Un sondage à un seul créneau n'a pas de sens — lance plutôt directement : *!catan ${example}*`,
+
+  pollSendFailed: () =>
+    `😵 Le sondage n'a pas pu partir (souci WhatsApp). Réessaie : *!catan sondage*`,
+
   // ── Aide ─────────────────────────────────────────────────────────────────
   help: () =>
     `🎲 *El-Shella — commandes*\n\n` +
@@ -112,7 +120,7 @@ export const STR = {
     `*!catan annuler* — annuler la session active\n` +
     `*!catan fuseau <zone>* — régler ton fuseau (ex: Africa/Tunis)\n` +
     `*!catan aide* — ce message\n\n` +
-    `Heures : français (ce soir 20h, demain, samedi 15h), darija (lyoum, ghodwa, m3a 8) ou 20h30. ` +
+    `Heures : français (ce soir 20h, demain 19h30, samedi 15h), darija (lyoum 20h, ghodwa m3a 8) ou 20h30. ` +
     `On confirme dès ${QUORUM} joueurs ✅`,
 }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { formatClock, formatGameTime, slotLabel } from './format.js'
+import { formatClock, formatDeadline, formatGameTime, slotLabel } from './format.js'
 
 const TZ = 'Africa/Tunis'
 // Friday 2026-06-12, 14:00 in Tunis
@@ -39,4 +39,9 @@ test('slotLabel: compact explicit label for poll options', () => {
 test('formatClock: bare 24h time', () => {
   assert.equal(formatClock(new Date('2026-06-12T18:00:00Z'), TZ), '19h00')
   assert.equal(formatClock(new Date('2026-06-12T08:05:00Z'), TZ), '9h05')
+})
+
+test('formatDeadline: same-day → clock only (never "avant aujourd\'hui")', () => {
+  assert.equal(formatDeadline(new Date('2026-06-12T17:00:00Z'), TZ, NOW), '18h00')
+  assert.equal(formatDeadline(new Date('2026-06-13T17:00:00Z'), TZ, NOW), 'demain à 18h00')
 })

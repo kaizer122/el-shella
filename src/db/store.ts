@@ -105,6 +105,8 @@ export interface NewSession {
 
 interface SessionPatch {
   status?: SessionStatus
+  /** A locked poll rescheduled via !catan changer becomes a rally. */
+  mode?: SessionMode
   gameAt?: number | null
   venue?: string | null
   lobbyId?: string | null
@@ -117,6 +119,7 @@ interface SessionPatch {
 
 const PATCH_COLUMNS: Record<keyof SessionPatch, string> = {
   status: 'status',
+  mode: 'mode',
   gameAt: 'game_at',
   venue: 'venue',
   lobbyId: 'lobby_id',
@@ -195,6 +198,15 @@ export class Store {
     return toSession(this.db.prepare('SELECT * FROM sessions WHERE message_id = ?').get(messageId))
   }
 
+  /** Resolve a reaction target: main announcement OR the fallback tally message. */
+  sessionByAnyMessageId(messageId: string): SessionRow | undefined {
+    return toSession(
+      this.db
+        .prepare('SELECT * FROM sessions WHERE message_id = ? OR tally_message_id = ?')
+        .get(messageId, messageId),
+    )
+  }
+
   updateSession(id: number, patch: SessionPatch): void {
     const keys = Object.keys(patch) as (keyof SessionPatch)[]
     if (keys.length === 0) return
@@ -215,10 +227,12 @@ export class Store {
       .run(sessionId, voter, vote, now)
   }
 
-  deleteVote(sessionId: number, voter: string): void {
-    this.db
+  /** @returns true if a vote actually existed and was removed. */
+  deleteVote(sessionId: number, voter: string): boolean {
+    const info = this.db
       .prepare('DELETE FROM votes WHERE session_id = ? AND voter_jid = ?')
       .run(sessionId, voter)
+    return info.changes > 0
   }
 
   clearVotes(sessionId: number): void {

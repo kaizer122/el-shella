@@ -26,7 +26,8 @@ export function normalizeDarija(text: string): string {
   return text
     .replace(/\bm3a\s+(\d{1,2})h?(?:\s*(?:w|ou|o)\s*nos\b)?/gi, (m, n: string) => {
       const raw = Number(n)
-      const hour = raw >= 1 && raw <= 11 ? raw + 12 : raw
+      // 1-11 → evening; 12 → midnight (⚠️ native-speaker call), 13+ literal.
+      const hour = raw >= 1 && raw <= 11 ? raw + 12 : raw === 12 ? 0 : raw
       const half = /nos\s*$/i.test(m.trim())
       return `à ${hour}h${half ? '30' : ''}`
     })
@@ -57,14 +58,23 @@ const shiftWallDay = (
  */
 export function parseTimeExpression(text: string, opts: ParseOpts): ParsedTime | null {
   const normalized = normalizeDarija(text)
+  const chronoOpts = { forwardDate: opts.forwardDate ?? true }
   const offset = tzOffsetMinutes(opts.now, opts.tz)
-  const results = chronoFr.parse(
-    normalized,
-    { instant: opts.now, timezone: offset },
-    { forwardDate: opts.forwardDate ?? true },
-  )
-  const result = results[0]
+  let result = chronoFr.parse(normalized, { instant: opts.now, timezone: offset }, chronoOpts)[0]
   if (!result || !result.start.isCertain('hour')) return null
+
+  // The offset was sampled at `now`; if the parsed date sits on the other side
+  // of a DST transition the wall time is off by the DST delta — re-parse with
+  // the offset that actually applies at the target.
+  const targetOffset = tzOffsetMinutes(result.start.date(), opts.tz)
+  if (targetOffset !== offset) {
+    const reparsed = chronoFr.parse(
+      normalized,
+      { instant: opts.now, timezone: targetOffset },
+      chronoOpts,
+    )[0]
+    if (reparsed?.start.isCertain('hour')) result = reparsed
+  }
 
   let date = result.start.date()
 
@@ -72,6 +82,11 @@ export function parseTimeExpression(text: string, opts: ParseOpts): ParsedTime |
   const after = normalized.slice(result.index + result.text.length)
   const amSuffix = /^\s*(?:du|le)\s+mat(?:in)?\b/i.test(after)
   const pmSuffix = /^\s*(?:du\s+soir|de\s+l['’]\s*ap)/i.test(after)
+
+  // An explicitly-named day ("demain", "samedi") must never be shifted to a
+  // neighbouring day by the ambiguity handling below.
+  const dayKnown = result.start.isCertain('day') || result.start.isCertain('weekday')
+  const dayOffsets = dayKnown ? [0] : [-1, 0]
 
   const hour = result.start.get('hour') ?? 0
   if (pmSuffix && hour >= 1 && hour <= 11) {
@@ -83,7 +98,7 @@ export function parseTimeExpression(text: string, opts: ParseOpts): ParsedTime |
       { ...shiftWallDay(wall, -1), hour: wall.hour + 12, minute: wall.minute },
       opts.tz,
     )
-    date = prevDay.getTime() > opts.now.getTime() ? prevDay : sameDay
+    date = !dayKnown && prevDay.getTime() > opts.now.getTime() ? prevDay : sameDay
   }
 
   // Evening preference for meridiem-ambiguous small hours.
@@ -91,7 +106,7 @@ export function parseTimeExpression(text: string, opts: ParseOpts): ParsedTime |
   if (ambiguous && hour >= 1 && hour <= 11) {
     const wall = zonedParts(date, opts.tz)
     const candidates: Date[] = []
-    for (const dayOffset of [-1, 0]) {
+    for (const dayOffset of dayOffsets) {
       const day = shiftWallDay(wall, dayOffset)
       for (const h of [hour, hour + 12]) {
         if (h > 23) continue
@@ -117,5 +132,8 @@ export function detectConcreteTime(text: string, opts: ParseOpts): Date | null {
   // (past) 8h and be dropped, instead of rolling forward to tomorrow.
   const parsed = parseTimeExpression(text, { ...opts, forwardDate: false })
   if (!parsed) return null
+  // Relative durations ("dans 5 min", "dans 2 heures") are arrival chatter,
+  // not schedule proposals.
+  if (/^dans\b/i.test(parsed.matchedText.trim())) return null
   return parsed.date.getTime() > opts.now.getTime() ? parsed.date : null
 }

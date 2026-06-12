@@ -16,9 +16,13 @@ class FakeMessenger implements Messenger {
   polls: { jid: string; title: string; optionLabels: string[] }[] = []
   members: string[] = [ALICE, BOB, CAROL, DAVE, EVE]
   editResult = true
+  pollFails = false
+  /** When set, sendText awaits this gate (for re-entrancy tests). */
+  sendGate: Promise<void> | null = null
   private n = 0
 
   async sendText(jid: string, text: string, mentions?: string[]) {
+    if (this.sendGate) await this.sendGate
     this.sent.push({ jid, text, mentions })
     return `m${++this.n}`
   }
@@ -27,6 +31,7 @@ class FakeMessenger implements Messenger {
     return this.editResult
   }
   async sendPoll(jid: string, title: string, optionLabels: string[]) {
+    if (this.pollFails) return null
     this.polls.push({ jid, title, optionLabels })
     return { messageId: `poll${++this.n}`, encKey: Buffer.from('secret') }
   }
@@ -182,6 +187,26 @@ test('rally: tally edit failure falls back to a fresh tally message', async () =
   assert.ok(messenger.lastText()?.text.includes('2/4'))
 })
 
+test('changing ✅ to another emoji retracts the vote (WhatsApp replaces reactions)', async () => {
+  const { bot, store } = setup()
+  await bot.handleMessage(msg('!catan ce soir 20h'))
+  const s = store.activeSession(G)
+  assert.ok(s)
+  await bot.handleReaction(react('✅', BOB, 'm1'))
+  await bot.handleReaction(react('👍', BOB, 'm1'))
+  assert.deepEqual(
+    store.votes(s.id).map((v) => v.voter),
+    [ALICE],
+  )
+})
+
+test('announcement and tally mention players, not raw ids', async () => {
+  const { bot, messenger } = setup()
+  await bot.handleMessage(msg('!catan ce soir 20h'))
+  assert.deepEqual(messenger.sent[0]?.mentions, [ALICE])
+  assert.ok(messenger.sent[0]?.text.includes('@100'))
+})
+
 // ── scheduler jobs ───────────────────────────────────────────────────────────
 
 test('deadline without quorum closes the rally', async () => {
@@ -231,6 +256,45 @@ test('pregame reminder pings locked-in players with the lobby link when online',
   assert.ok(reminder?.text.includes('10 minutes'))
   assert.ok(reminder?.text.includes(`colonist.io/#${s.lobbyId}`))
   assert.deepEqual(reminder?.mentions, [ALICE, BOB, CAROL, DAVE])
+})
+
+test('nudge matches voters to members across jid device suffixes', async () => {
+  const { bot, messenger, setClock } = setup()
+  await bot.handleMessage(msg('!catan ce soir 20h'))
+  await bot.handleReaction(react('✅', '200:1@lid', 'm1')) // Bob, device-suffixed form
+  setClock('2026-06-12T17:30:01Z')
+  await bot.tick()
+  assert.deepEqual(messenger.lastText()?.mentions, [CAROL, DAVE, EVE])
+})
+
+test('tick is re-entrancy guarded — overlapping ticks never double-fire jobs', async () => {
+  // Two groups, each with a nudge due. A slow send in tick #1 must not let
+  // tick #2 re-pick the second group's nudge (nudges have no status change
+  // to act as an accidental idempotency guard).
+  const { bot, messenger, setClock } = setup()
+  await bot.handleMessage(msg('!catan ce soir 20h'))
+  await bot.handleMessage({ groupJid: 'autre@g.us', senderJid: ALICE, text: '!catan ce soir 20h' })
+  let release!: () => void
+  messenger.sendGate = new Promise<void>((r) => {
+    release = r
+  })
+  setClock('2026-06-12T17:30:01Z') // both nudges due
+  const first = bot.tick() // hangs inside the first gated sendText
+  const second = bot.tick() // must no-op while the first is in flight
+  release()
+  messenger.sendGate = null
+  await Promise.all([first, second])
+  assert.equal(messenger.sent.filter((m) => m.text.includes('manque')).length, 2)
+})
+
+test('jobs for games already long past are dropped silently after downtime', async () => {
+  const { bot, store, messenger, setClock } = setup()
+  await bot.handleMessage(msg('!catan ce soir 20h'))
+  const sentBefore = messenger.sent.length
+  setClock('2026-06-12T20:00:00Z') // 21:00 Tunis — an hour AFTER game time
+  await bot.tick()
+  assert.equal(store.sessionByMessageId('m1')?.status, 'closed')
+  assert.equal(messenger.sent.length, sentBefore) // no zombie announcements
 })
 
 test('short-notice rally: deadline now+5min, no nudge', async () => {
@@ -296,6 +360,22 @@ test('poll: explicit slots → native poll + deadline 1h before earliest', async
     due.map((j) => j.type),
     ['deadline'],
   )
+})
+
+test('poll: a single slot is rejected with a rally hint (WhatsApp needs ≥2 options)', async () => {
+  const { bot, store, messenger } = setup()
+  await bot.handleMessage(msg('!catan sondage 20h'))
+  assert.equal(store.activeSession(G), undefined)
+  assert.equal(messenger.polls.length, 0)
+  assert.ok(messenger.lastText()?.text.includes('!catan 20h'))
+})
+
+test('poll: send failure is announced, not silent', async () => {
+  const { bot, store, messenger } = setup()
+  messenger.pollFails = true
+  await bot.handleMessage(msg('!catan sondage mar20h mer21h'))
+  assert.equal(store.activeSession(G), undefined)
+  assert.ok(messenger.lastText()?.text.includes('pas pu'))
 })
 
 test('poll: bad slot token → error, no poll', async () => {
@@ -401,6 +481,83 @@ test('changer: resets votes, re-pings previous joiners, reschedules jobs', async
     due.map((j) => j.type),
     ['nudge', 'deadline'],
   )
+})
+
+test('changer: reactions to the reschedule ping count and can re-lock', async () => {
+  const { bot, store } = setup()
+  await bot.handleMessage(msg('!catan ce soir 20h')) // m1
+  await bot.handleMessage(msg('!catan changer 21h', BOB)) // m2 = reschedule ping
+  const s = store.sessionByMessageId('m2')
+  assert.ok(s, 'the reschedule ping is the new vote target')
+  for (const friend of [ALICE, BOB, CAROL, DAVE]) {
+    await bot.handleReaction(react('✅', friend, 'm2'))
+  }
+  assert.equal(store.getSession(s.id)?.status, 'locked')
+})
+
+test('poll: late votes after lock are recorded for the pregame ping', async () => {
+  const { bot, messenger, setClock } = setup()
+  await bot.handleMessage(msg('!catan sondage mar20h mer21h'))
+  for (const voter of [ALICE, BOB, CAROL, DAVE]) {
+    await bot.handlePollVote({
+      messageId: 'poll1',
+      voterJid: voter,
+      selectedLabels: ['mar 16/06 20h00'],
+    })
+  }
+  setClock('2026-06-16T18:00:01Z')
+  await bot.tick() // locks Tuesday 20:00
+  // Eve taps the winning slot AFTER the lock — everyone's welcome (SPEC §4)
+  await bot.handlePollVote({
+    messageId: 'poll1',
+    voterJid: EVE,
+    selectedLabels: ['mar 16/06 20h00'],
+  })
+  setClock('2026-06-16T18:50:01Z')
+  await bot.tick()
+  assert.deepEqual(messenger.lastText()?.mentions, [ALICE, BOB, CAROL, DAVE, EVE])
+})
+
+test('changer: refused while a poll is open, allowed once it locked (becomes a rally)', async () => {
+  const { bot, store, messenger, setClock } = setup()
+  await bot.handleMessage(msg('!catan sondage mar20h mer21h'))
+  const s = store.sessionByMessageId('poll1')
+  assert.ok(s)
+
+  await bot.handleMessage(msg('!catan changer mercredi 21h', EVE))
+  assert.ok(messenger.lastText()?.text.includes('sondage')) // refused while voting
+
+  for (const voter of [ALICE, BOB, CAROL, DAVE]) {
+    await bot.handlePollVote({
+      messageId: 'poll1',
+      voterJid: voter,
+      selectedLabels: ['mar 16/06 20h00'],
+    })
+  }
+  setClock('2026-06-16T18:00:01Z')
+  await bot.tick() // locked Tuesday 20:00
+
+  await bot.handleMessage(msg('!catan changer mercredi 21h', EVE))
+  const after = store.getSession(s.id)
+  assert.equal(after?.status, 'open')
+  assert.equal(after?.mode, 'rally') // re-confirmation works via ✅ reactions
+  assert.equal(after?.gameAt, new Date('2026-06-17T20:00:00Z').getTime())
+  assert.equal(store.votes(s.id).length, 0)
+  const newTarget = after?.messageId
+  assert.ok(newTarget)
+  for (const friend of [ALICE, BOB, CAROL, DAVE]) {
+    await bot.handleReaction(react('✅', friend, newTarget))
+  }
+  assert.equal(store.getSession(s.id)?.status, 'locked')
+})
+
+test('reschedule offer formats the time in the proposer timezone', async () => {
+  const { bot, messenger } = setup()
+  await bot.handleMessage(msg('!catan ce soir 20h'))
+  await bot.handleMessage(msg('!catan fuseau Europe/Paris', BOB))
+  await bot.handleMessage(msg('plutôt 21h ?', BOB))
+  const offer = messenger.sent.find((m) => m.text.includes('!catan changer'))
+  assert.ok(offer?.text.includes('21h00'), `expected Paris time in: ${offer?.text}`)
 })
 
 test('changer: third reschedule suggests a poll', async () => {

@@ -5,9 +5,16 @@ import type { Logger, Messenger } from '../engine/session.js'
 import { norm, userpart } from './identity.js'
 import type { MessageStore } from './messageStore.js'
 
+// WhatsApp rejects edits after ~15 minutes — but Baileys gives NO error signal
+// for a too-late edit (it just silently never applies). Stop editing slightly
+// before the window closes so the engine falls back to a fresh message.
+const EDIT_WINDOW_MS = 14 * 60_000
+
 export class BaileysMessenger implements Messenger {
   /** Ids of messages this process sent — used to skip our own upserts. */
   readonly sentIds = new Set<string>()
+  /** Sent-at timestamps for the edit-window check. */
+  private sentAt = new Map<string, number>()
 
   constructor(
     private getSock: () => WASocket,
@@ -18,9 +25,13 @@ export class BaileysMessenger implements Messenger {
   private trackSent(id: string | null | undefined): void {
     if (!id) return
     this.sentIds.add(id)
+    this.sentAt.set(id, Date.now())
     if (this.sentIds.size > 2000) {
       const oldest = this.sentIds.values().next().value
-      if (oldest !== undefined) this.sentIds.delete(oldest)
+      if (oldest !== undefined) {
+        this.sentIds.delete(oldest)
+        this.sentAt.delete(oldest)
+      }
     }
   }
 
@@ -42,16 +53,23 @@ export class BaileysMessenger implements Messenger {
     text: string,
     mentions?: string[],
   ): Promise<boolean> {
+    // A too-late edit fails SILENTLY on the Baileys side, so the window has to
+    // be enforced here. Unknown id (e.g. sent before a restart) → don't trust it.
+    const sentAt = this.sentAt.get(editMessageId)
+    if (sentAt === undefined || Date.now() - sentAt > EDIT_WINDOW_MS) return false
     try {
       const sent = await this.getSock().sendMessage(jid, {
         text,
         mentions,
         edit: { remoteJid: jid, id: editMessageId, fromMe: true },
       })
-      this.trackSent(sent?.key?.id)
+      // Track the edit's own protocol message so the router skips its upsert;
+      // the EDIT WINDOW still anchors on the original message id.
+      if (sent?.key?.id) {
+        this.sentIds.add(sent.key.id)
+      }
       return true
     } catch (err) {
-      // Expected after WhatsApp's ~15-minute edit window — caller falls back.
       this.log.warn({ err, jid, editMessageId }, 'editText failed')
       return false
     }

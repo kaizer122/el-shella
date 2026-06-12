@@ -46,6 +46,31 @@ test('sessionByMessageId finds the rally/poll message owner', () => {
   assert.equal(store.sessionByMessageId('nope'), undefined)
 })
 
+test('sessionByAnyMessageId also matches the tally message (fallback vote target)', () => {
+  const store = makeStore()
+  const s = store.createSession(baseSession)
+  store.updateSession(s.id, { messageId: 'MAIN', tallyMessageId: 'TALLY' })
+  assert.equal(store.sessionByAnyMessageId('MAIN')?.id, s.id)
+  assert.equal(store.sessionByAnyMessageId('TALLY')?.id, s.id)
+  assert.equal(store.sessionByAnyMessageId('nope'), undefined)
+})
+
+test('deleteVote reports whether anything was removed', () => {
+  const store = makeStore()
+  const s = store.createSession(baseSession)
+  store.setVote(s.id, 'alice@lid', 'in', NOW)
+  assert.equal(store.deleteVote(s.id, 'alice@lid'), true)
+  assert.equal(store.deleteVote(s.id, 'alice@lid'), false)
+  assert.equal(store.deleteVote(s.id, 'ghost@lid'), false)
+})
+
+test('updateSession can flip the mode (locked poll rescheduled into a rally)', () => {
+  const store = makeStore()
+  const s = store.createSession({ ...baseSession, mode: 'poll' })
+  store.updateSession(s.id, { mode: 'rally' })
+  assert.equal(store.getSession(s.id)?.mode, 'rally')
+})
+
 test('votes upsert per voter, clear resets all', () => {
   const store = makeStore()
   const s = store.createSession(baseSession)

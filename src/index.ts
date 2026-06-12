@@ -30,6 +30,15 @@ async function main(): Promise<void> {
   )
   const bot = new Bot({ store, messenger, defaultTz: ENV.defaultTz, logger })
 
+  // DB-persisted jobs + tick loop: restart-proof scheduling (SPEC §12).
+  // Started only once the connection is OPEN: backlogged jobs are marked done
+  // when they run, so firing them into a half-open socket would lose their
+  // announcements forever.
+  const tick = () => {
+    bot.tick().catch((err) => logger.error({ err }, 'tick failed'))
+  }
+  let interval: NodeJS.Timeout | null = null
+
   await startConnection({
     authDir: ENV.authDir,
     logger,
@@ -38,18 +47,15 @@ async function main(): Promise<void> {
       sock = s
       registerHandlers(s, { bot, store, messages, messenger, logger })
     },
+    onOpen: () => {
+      if (!interval) interval = setInterval(tick, CONFIG.tickMs)
+      tick() // catch up on jobs that came due while offline
+    },
   })
-
-  // DB-persisted jobs + tick loop: restart-proof scheduling (SPEC §12).
-  const tick = () => {
-    bot.tick().catch((err) => logger.error({ err }, 'tick failed'))
-  }
-  const interval = setInterval(tick, CONFIG.tickMs)
-  tick() // catch up immediately after (re)start
 
   const shutdown = (signal: string) => {
     logger.info({ signal }, 'shutting down')
-    clearInterval(interval)
+    if (interval) clearInterval(interval)
     try {
       sock?.end(undefined)
       db.close()

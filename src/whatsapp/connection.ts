@@ -19,14 +19,18 @@ export interface ConnectionOpts {
   getMessage: (key: proto.IMessageKey) => Promise<proto.IMessage | undefined>
   /** Called for every (re)created socket — re-register event handlers here. */
   onSocket: (sock: WASocket) => void
+  /** Called every time the connection reaches 'open'. */
+  onOpen?: () => void
 }
 
 // Codes after which reconnecting is harmful or pointless.
+// NOTE: 500 (badSession) is deliberately NOT here — rc13 uses 500 as the
+// DEFAULT code for any unknown stream error, so treating it as fatal would
+// kill the bot on transient hiccups with misleading "re-scan" advice.
 const FATAL: Record<number, string> = {
   [DisconnectReason.loggedOut]: 'logged out — delete the auth dir and re-scan the QR',
   [DisconnectReason.connectionReplaced]: 'another session took over — not fighting it',
   [DisconnectReason.forbidden]: '403 forbidden — possible ban, NOT retrying',
-  [DisconnectReason.badSession]: 'bad session files — delete the auth dir and re-scan',
   405: '405 — WhatsApp refused the connection (rate/ban protection), NOT retrying',
 }
 
@@ -56,6 +60,7 @@ export async function startConnection(opts: ConnectionOpts): Promise<void> {
       if (connection === 'open') {
         attempts = 0
         opts.logger.info({ user: sock.user?.id }, 'connected to WhatsApp')
+        opts.onOpen?.()
       }
       if (connection === 'close') {
         const code = (lastDisconnect?.error as any)?.output?.statusCode as number | undefined

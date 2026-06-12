@@ -38,6 +38,15 @@ export function formatGameTime(game: Date, tz: string, now: Date): string {
 }
 
 /**
+ * Deadline display for "Votez avant …": clock-only when the deadline is today
+ * ("avant aujourd'hui à 18h00" is broken French), full form otherwise.
+ */
+export function formatDeadline(deadline: Date, tz: string, now: Date): string {
+  const sameDay = dayStart(deadline, tz) === dayStart(now, tz)
+  return sameDay ? formatClock(deadline, tz) : formatGameTime(deadline, tz, now)
+}
+
+/**
  * "ven 12/06 19h00" — explicit, unambiguous poll-option label.
  * Also the stable key votes are matched against, so it must be unique per slot.
  */
