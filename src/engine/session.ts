@@ -1,0 +1,594 @@
+// Session orchestrator: commands → session lifecycle → messages & scheduled jobs.
+// All WhatsApp IO goes through the injected Messenger so this whole layer is
+// unit-testable; the Baileys adapter implements Messenger in src/whatsapp/.
+
+import { parseCommand } from '../commands/parse.js'
+import { CONFIG } from '../config.js'
+import type { JobRow, SessionRow, Store } from '../db/store.js'
+import { STR, sessionDesc } from '../strings.fr.js'
+import { formatClock, formatGameTime, slotLabel } from './format.js'
+import { lobbyUrl, newLobbyId } from './lobby.js'
+import { type PollOption, pollResult } from './poll.js'
+import { emojiToRallyAction, hasQuorum, rallyTally } from './rally.js'
+import { defaultSlots, parseSlotToken } from './slots.js'
+import { detectConcreteTime, parseTimeExpression } from './time.js'
+import { pollDeadline, rallyTimings } from './timing.js'
+import { isValidTz } from './tz.js'
+import { tzFromPhoneJid } from './usertz.js'
+
+export interface Messenger {
+  /** Send a text message; returns the sent message id (or null on failure). */
+  sendText(jid: string, text: string, mentions?: string[]): Promise<string | null>
+  /** Edit a previously sent bot message; false when the edit fails (e.g. window expired). */
+  editText(jid: string, editMessageId: string, text: string, mentions?: string[]): Promise<boolean>
+  /** Send a native multi-answer poll; returns its id and messageSecret. */
+  sendPoll(
+    jid: string,
+    title: string,
+    optionLabels: string[],
+  ): Promise<{ messageId: string; encKey: Buffer } | null>
+  /** JIDs of the group's members, the bot itself excluded. */
+  groupMemberJids(groupJid: string): Promise<string[]>
+}
+
+export interface Logger {
+  info(obj: unknown, msg?: string): void
+  warn(obj: unknown, msg?: string): void
+  error(obj: unknown, msg?: string): void
+}
+
+const NOOP_LOGGER: Logger = { info: () => {}, warn: () => {}, error: () => {} }
+
+export interface BotDeps {
+  store: Store
+  messenger: Messenger
+  /** Display timezone for the group + parsing fallback (SPEC §1). */
+  defaultTz: string
+  now?: () => Date
+  rng?: () => number
+  logger?: Logger
+}
+
+export interface IncomingMessage {
+  groupJid: string
+  senderJid: string
+  /** Phone-number JID of the sender when known (LID groups), for tz inference. */
+  senderPn?: string | null
+  text: string
+}
+
+export interface IncomingReaction {
+  groupJid: string
+  targetMessageId: string
+  reactorJid: string
+  /** Falsy text = reaction removed. */
+  emoji: string | null
+}
+
+export interface IncomingPollVote {
+  messageId: string
+  voterJid: string
+  /** Option labels currently selected by this voter (absolute set). */
+  selectedLabels: string[]
+}
+
+const userpart = (jid: string): string => jid.split('@')[0]?.split(':')[0] ?? jid
+const mentionTag = (jid: string): string => `@${userpart(jid)}`
+
+export class Bot {
+  private store: Store
+  private messenger: Messenger
+  private defaultTz: string
+  private clock: () => Date
+  private rng: () => number
+  private log: Logger
+  /** sessionId → senders already offered a reschedule (in-memory; resets on restart). */
+  private rescheduleOffers = new Map<number, Set<string>>()
+
+  constructor(deps: BotDeps) {
+    this.store = deps.store
+    this.messenger = deps.messenger
+    this.defaultTz = deps.defaultTz
+    this.clock = deps.now ?? (() => new Date())
+    this.rng = deps.rng ?? Math.random
+    this.log = deps.logger ?? NOOP_LOGGER
+  }
+
+  private now(): Date {
+    return this.clock()
+  }
+
+  private resolveTz(senderJid: string, senderPn?: string | null): string {
+    return (
+      this.store.getUserTz(senderJid) ?? tzFromPhoneJid(senderPn ?? senderJid) ?? this.defaultTz
+    )
+  }
+
+  // ── entry points ─────────────────────────────────────────────────────────
+
+  async handleMessage(msg: IncomingMessage): Promise<void> {
+    const cmd = parseCommand(msg.text)
+    if (!cmd) {
+      await this.maybeOfferReschedule(msg)
+      return
+    }
+    switch (cmd.kind) {
+      case 'help':
+        await this.messenger.sendText(msg.groupJid, STR.help())
+        return
+      case 'tz':
+        await this.setTz(msg, cmd.zone)
+        return
+      case 'cancel':
+        await this.cancel(msg)
+        return
+      case 'reschedule':
+        await this.reschedule(msg, cmd.timeText)
+        return
+      case 'rally':
+        await this.createRally(msg, cmd.online, cmd.timeText, cmd.venue)
+        return
+      case 'poll':
+        await this.createPoll(msg, cmd.online, cmd.slotTokens)
+        return
+    }
+  }
+
+  async handleReaction(r: IncomingReaction): Promise<void> {
+    const session = this.store.sessionByMessageId(r.targetMessageId)
+    if (!session || session.mode !== 'rally') return
+    if (session.status !== 'open' && session.status !== 'locked') return
+    const action = emojiToRallyAction(r.emoji)
+    if (!action) return
+
+    if (action === 'retract') this.store.deleteVote(session.id, r.reactorJid)
+    else this.store.setVote(session.id, r.reactorJid, action, this.now().getTime())
+
+    if (session.status !== 'open') return // late joiners on a locked game: recorded, silently
+    const { ins } = rallyTally(this.store.votes(session.id))
+    if (hasQuorum(ins.length)) {
+      await this.lockRally(session, ins)
+    } else {
+      await this.updateTally(session, ins)
+    }
+  }
+
+  async handlePollVote(v: IncomingPollVote): Promise<void> {
+    const session = this.store.sessionByMessageId(v.messageId)
+    if (!session || session.mode !== 'poll' || session.status !== 'open') return
+    if (v.selectedLabels.length === 0) {
+      this.store.deleteVote(session.id, v.voterJid)
+    } else {
+      this.store.setVote(
+        session.id,
+        v.voterJid,
+        JSON.stringify(v.selectedLabels),
+        this.now().getTime(),
+      )
+    }
+  }
+
+  /** Scheduler pulse: run everything that is due (SPEC §12). */
+  async tick(): Promise<void> {
+    const due = this.store.dueJobs(this.now().getTime())
+    for (const job of due) {
+      // Complete first: a failing reminder must not retry-spam the group.
+      this.store.completeJob(job.id)
+      try {
+        await this.runJob(job)
+      } catch (err) {
+        this.log.error({ err, job }, 'job failed')
+      }
+    }
+  }
+
+  // ── rally ────────────────────────────────────────────────────────────────
+
+  private async createRally(
+    msg: IncomingMessage,
+    online: boolean,
+    timeText: string,
+    venue: string | null,
+  ): Promise<void> {
+    const now = this.now()
+    const tz = this.resolveTz(msg.senderJid, msg.senderPn)
+    const parsed = timeText === '' ? null : parseTimeExpression(timeText, { now, tz })
+    if (!parsed) {
+      await this.messenger.sendText(msg.groupJid, STR.badTime())
+      return
+    }
+    if (parsed.date.getTime() <= now.getTime()) {
+      await this.messenger.sendText(msg.groupJid, STR.pastTime())
+      return
+    }
+
+    await this.replaceActive(msg.groupJid)
+
+    const session = this.store.createSession({
+      groupJid: msg.groupJid,
+      mode: 'rally',
+      gameType: online ? 'online' : 'local',
+      gameAt: parsed.date.getTime(),
+      venue,
+      creatorJid: msg.senderJid,
+      createdAt: now.getTime(),
+    })
+    if (online) this.store.updateSession(session.id, { lobbyId: newLobbyId(this.rng) })
+    // The proposer is in by definition.
+    this.store.setVote(session.id, msg.senderJid, 'in', now.getTime())
+
+    const timings = rallyTimings(parsed.date, now)
+    this.store.addJob(session.id, 'deadline', timings.deadlineAt.getTime())
+    if (timings.nudgeAt) this.store.addJob(session.id, 'nudge', timings.nudgeAt.getTime())
+
+    const text = this.rallyText(parsed.date, venue, online, [msg.senderJid])
+    const messageId = await this.messenger.sendText(msg.groupJid, text)
+    if (messageId) this.store.updateSession(session.id, { messageId })
+  }
+
+  private rallyText(gameAt: Date, venue: string | null, online: boolean, ins: string[]): string {
+    const created = STR.rallyCreated(
+      formatGameTime(gameAt, this.defaultTz, this.now()),
+      venue,
+      online,
+    )
+    return `${created}\n\n${STR.rallyTally(ins.length, ins.map(userpart))}`
+  }
+
+  /** Live tally (SPEC §3): edit the announcement; if the edit window has
+   *  closed, send a fresh tally message and keep editing that one. */
+  private async updateTally(session: SessionRow, ins: string[]): Promise<void> {
+    const fresh = this.store.getSession(session.id)
+    if (!fresh) return
+    const editTarget = fresh.tallyMessageId ?? fresh.messageId
+    const text = fresh.tallyMessageId
+      ? STR.rallyTally(ins.length, ins.map(userpart))
+      : this.rallyText(new Date(fresh.gameAt ?? 0), fresh.venue, fresh.gameType === 'online', ins)
+    if (editTarget && (await this.messenger.editText(fresh.groupJid, editTarget, text))) return
+    const sentId = await this.messenger.sendText(
+      fresh.groupJid,
+      STR.rallyTally(ins.length, ins.map(userpart)),
+    )
+    if (sentId) this.store.updateSession(session.id, { tallyMessageId: sentId })
+  }
+
+  private async lockRally(session: SessionRow, ins: string[]): Promise<void> {
+    const fresh = this.store.getSession(session.id)
+    if (!fresh || fresh.gameAt === null) return
+    this.store.cancelJobs(fresh.id, ['deadline', 'nudge'])
+    this.store.updateSession(fresh.id, { status: 'locked' })
+    this.store.addJob(fresh.id, 'pregame', fresh.gameAt - CONFIG.pregameBeforeMs)
+    await this.messenger.sendText(
+      fresh.groupJid,
+      STR.rallyLocked(
+        formatGameTime(new Date(fresh.gameAt), this.defaultTz, this.now()),
+        fresh.venue,
+        ins.map(mentionTag),
+        fresh.gameType === 'online' && fresh.lobbyId ? lobbyUrl(fresh.lobbyId) : null,
+      ),
+      ins,
+    )
+  }
+
+  // ── poll ─────────────────────────────────────────────────────────────────
+
+  private async createPoll(
+    msg: IncomingMessage,
+    online: boolean,
+    slotTokens: string[],
+  ): Promise<void> {
+    const now = this.now()
+    const tz = this.resolveTz(msg.senderJid, msg.senderPn)
+
+    let slots: Date[]
+    if (slotTokens.length === 0) {
+      slots = defaultSlots({ now, tz: this.defaultTz })
+    } else {
+      slots = []
+      for (const token of slotTokens) {
+        const at = parseSlotToken(token, { now, tz })
+        if (!at) {
+          await this.messenger.sendText(msg.groupJid, STR.badSlot(token))
+          return
+        }
+        slots.push(at)
+      }
+    }
+    // chronological + dedupe
+    slots = [...new Map(slots.map((d) => [d.getTime(), d])).values()].sort(
+      (a, b) => a.getTime() - b.getTime(),
+    )
+    if (slots.length === 0) {
+      await this.messenger.sendText(msg.groupJid, STR.badTime())
+      return
+    }
+    if (slots.length > CONFIG.maxPollOptions) {
+      await this.messenger.sendText(msg.groupJid, STR.tooManySlots(CONFIG.maxPollOptions))
+      return
+    }
+
+    await this.replaceActive(msg.groupJid)
+
+    const options: PollOption[] = slots.map((d) => ({
+      label: slotLabel(d, this.defaultTz),
+      at: d.getTime(),
+    }))
+    const session = this.store.createSession({
+      groupJid: msg.groupJid,
+      mode: 'poll',
+      gameType: online ? 'online' : 'local',
+      gameAt: null,
+      venue: null,
+      creatorJid: msg.senderJid,
+      createdAt: now.getTime(),
+    })
+    if (online) this.store.updateSession(session.id, { lobbyId: newLobbyId(this.rng) })
+
+    const sent = await this.messenger.sendPoll(
+      msg.groupJid,
+      STR.pollTitle,
+      options.map((o) => o.label),
+    )
+    if (!sent) {
+      this.log.error({ groupJid: msg.groupJid }, 'poll send failed')
+      this.store.updateSession(session.id, { status: 'cancelled' })
+      return
+    }
+    this.store.updateSession(session.id, {
+      messageId: sent.messageId,
+      pollEncKey: sent.encKey,
+      pollOptions: JSON.stringify(options),
+    })
+
+    const firstSlot = slots[0]
+    if (!firstSlot) return
+    const deadline = pollDeadline(firstSlot, now)
+    this.store.addJob(session.id, 'deadline', deadline.getTime())
+    await this.messenger.sendText(
+      msg.groupJid,
+      STR.pollCreated(formatGameTime(deadline, this.defaultTz, now), online),
+    )
+  }
+
+  // ── scheduled jobs ───────────────────────────────────────────────────────
+
+  private async runJob(job: JobRow): Promise<void> {
+    const session = this.store.getSession(job.sessionId)
+    if (!session) return
+    switch (job.type) {
+      case 'deadline':
+        if (session.status !== 'open') return
+        if (session.mode === 'rally') await this.rallyDeadline(session)
+        else await this.pollDeadlineJob(session)
+        return
+      case 'nudge':
+        await this.nudge(session)
+        return
+      case 'pregame':
+        await this.pregame(session)
+        return
+    }
+  }
+
+  private async rallyDeadline(session: SessionRow): Promise<void> {
+    const { ins } = rallyTally(this.store.votes(session.id))
+    if (hasQuorum(ins.length)) {
+      // Race guard: quorum reached right at the deadline still locks the game.
+      await this.lockRally(session, ins)
+      return
+    }
+    this.store.cancelJobs(session.id)
+    this.store.updateSession(session.id, { status: 'closed' })
+    await this.messenger.sendText(
+      session.groupJid,
+      STR.rallyDead(
+        formatGameTime(new Date(session.gameAt ?? 0), this.defaultTz, this.now()),
+        ins.length,
+      ),
+    )
+  }
+
+  private async pollDeadlineJob(session: SessionRow): Promise<void> {
+    const options: PollOption[] = JSON.parse(session.pollOptions ?? '[]')
+    const votes: Record<string, string[]> = {}
+    for (const row of this.store.votes(session.id)) {
+      try {
+        votes[row.voter] = JSON.parse(row.vote)
+      } catch {
+        // ignore malformed vote rows
+      }
+    }
+    const outcome = pollResult(options, votes, CONFIG.quorum)
+
+    if (outcome.winner) {
+      const winner = outcome.winner
+      this.store.cancelJobs(session.id)
+      this.store.updateSession(session.id, { status: 'locked', gameAt: winner.at })
+      this.store.addJob(session.id, 'pregame', winner.at - CONFIG.pregameBeforeMs)
+      await this.messenger.sendText(
+        session.groupJid,
+        STR.pollWinner(
+          winner.label,
+          winner.voters.length,
+          winner.voters.map(mentionTag),
+          session.gameType === 'online' && session.lobbyId ? lobbyUrl(session.lobbyId) : null,
+        ),
+        winner.voters,
+      )
+      return
+    }
+
+    this.store.cancelJobs(session.id)
+    this.store.updateSession(session.id, { status: 'closed' })
+    await this.messenger.sendText(
+      session.groupJid,
+      STR.pollNoQuorum(outcome.best?.label ?? null, outcome.best?.voters.length ?? 0),
+    )
+  }
+
+  private async nudge(session: SessionRow): Promise<void> {
+    if (session.status !== 'open' || session.mode !== 'rally' || session.gameAt === null) return
+    const votes = this.store.votes(session.id)
+    const { ins } = rallyTally(votes)
+    if (hasQuorum(ins.length)) return
+    const responded = new Set(votes.map((v) => v.voter))
+    const members = await this.messenger.groupMemberJids(session.groupJid)
+    const silent = members.filter((m) => !responded.has(m))
+    const deadline = new Date(session.gameAt - CONFIG.deadlineBeforeGameMs)
+    await this.messenger.sendText(
+      session.groupJid,
+      STR.rallyNudge(
+        formatGameTime(new Date(session.gameAt), this.defaultTz, this.now()),
+        CONFIG.quorum - ins.length,
+        silent.map(mentionTag),
+        formatClock(deadline, this.defaultTz),
+      ),
+      silent,
+    )
+  }
+
+  private async pregame(session: SessionRow): Promise<void> {
+    if (session.status !== 'locked' || session.gameAt === null) return
+    const { ins } = rallyTally(this.store.votes(session.id))
+    const players = session.mode === 'poll' ? (this.pollWinnerVoters(session) ?? ins) : ins
+    await this.messenger.sendText(
+      session.groupJid,
+      STR.pregame(
+        formatGameTime(new Date(session.gameAt), this.defaultTz, this.now()),
+        session.venue,
+        players.map(mentionTag),
+        session.gameType === 'online' && session.lobbyId ? lobbyUrl(session.lobbyId) : null,
+      ),
+      players,
+    )
+  }
+
+  /** Voters of the locked poll slot (poll votes are JSON label arrays, not in/out). */
+  private pollWinnerVoters(session: SessionRow): string[] | null {
+    if (session.gameAt === null) return null
+    const options: PollOption[] = JSON.parse(session.pollOptions ?? '[]')
+    const winning = options.find((o) => o.at === session.gameAt)
+    if (!winning) return null
+    const voters: string[] = []
+    for (const row of this.store.votes(session.id)) {
+      try {
+        if ((JSON.parse(row.vote) as string[]).includes(winning.label)) voters.push(row.voter)
+      } catch {
+        // ignore malformed vote rows
+      }
+    }
+    return voters
+  }
+
+  // ── reschedule / cancel / tz (SPEC §6, §9) ───────────────────────────────
+
+  private async reschedule(msg: IncomingMessage, timeText: string): Promise<void> {
+    const now = this.now()
+    const session =
+      this.store.activeSession(msg.groupJid) ??
+      this.store.upcomingLockedSession(msg.groupJid, now.getTime())
+    if (!session) {
+      await this.messenger.sendText(msg.groupJid, STR.changerNoSession())
+      return
+    }
+    if (session.mode === 'poll') {
+      await this.messenger.sendText(msg.groupJid, STR.changerOnPoll())
+      return
+    }
+
+    const tz = this.resolveTz(msg.senderJid, msg.senderPn)
+    const parsed = timeText === '' ? null : parseTimeExpression(timeText, { now, tz })
+    if (!parsed) {
+      await this.messenger.sendText(msg.groupJid, STR.badTime())
+      return
+    }
+    if (parsed.date.getTime() <= now.getTime()) {
+      await this.messenger.sendText(msg.groupJid, STR.pastTime())
+      return
+    }
+
+    const previousIns = rallyTally(this.store.votes(session.id)).ins
+    this.store.clearVotes(session.id)
+    this.store.cancelJobs(session.id)
+    const count = session.rescheduleCount + 1
+    this.store.updateSession(session.id, {
+      status: 'open',
+      gameAt: parsed.date.getTime(),
+      rescheduleCount: count,
+      tallyMessageId: null,
+    })
+    const timings = rallyTimings(parsed.date, now)
+    this.store.addJob(session.id, 'deadline', timings.deadlineAt.getTime())
+    if (timings.nudgeAt) this.store.addJob(session.id, 'nudge', timings.nudgeAt.getTime())
+
+    await this.messenger.sendText(
+      msg.groupJid,
+      STR.rescheduled(
+        formatGameTime(parsed.date, this.defaultTz, now),
+        previousIns.map(mentionTag),
+      ),
+      previousIns,
+    )
+    if (count >= CONFIG.suggestPollAfterReschedules) {
+      await this.messenger.sendText(msg.groupJid, STR.suggestPoll())
+    }
+  }
+
+  private async cancel(msg: IncomingMessage): Promise<void> {
+    const session =
+      this.store.activeSession(msg.groupJid) ??
+      this.store.upcomingLockedSession(msg.groupJid, this.now().getTime())
+    if (!session) {
+      await this.messenger.sendText(msg.groupJid, STR.nothingToCancel())
+      return
+    }
+    this.store.cancelJobs(session.id)
+    this.store.updateSession(session.id, { status: 'cancelled' })
+    await this.messenger.sendText(msg.groupJid, STR.cancelled())
+  }
+
+  private async setTz(msg: IncomingMessage, zone: string | null): Promise<void> {
+    if (!zone || !isValidTz(zone)) {
+      await this.messenger.sendText(msg.groupJid, STR.tzInvalid(zone ?? ''))
+      return
+    }
+    this.store.setUserTz(msg.senderJid, zone)
+    await this.messenger.sendText(msg.groupJid, STR.tzSet(zone))
+  }
+
+  /** A new rally/poll replaces the in-progress session, with an announcement (SPEC §7). */
+  private async replaceActive(groupJid: string): Promise<void> {
+    const active = this.store.activeSession(groupJid)
+    if (!active) return
+    this.store.cancelJobs(active.id)
+    this.store.updateSession(active.id, { status: 'cancelled' })
+    this.rescheduleOffers.delete(active.id)
+    const timeStr = active.gameAt
+      ? formatGameTime(new Date(active.gameAt), this.defaultTz, this.now())
+      : null
+    await this.messenger.sendText(groupJid, STR.replaced(sessionDesc(active.mode, timeStr)))
+  }
+
+  /** SPEC §6: a non-joiner naming a concrete time gets pointed at !catan changer. */
+  private async maybeOfferReschedule(msg: IncomingMessage): Promise<void> {
+    const session = this.store.activeSession(msg.groupJid)
+    if (!session || session.mode !== 'rally') return
+    const { ins } = rallyTally(this.store.votes(session.id))
+    if (ins.includes(msg.senderJid)) return
+
+    const offered = this.rescheduleOffers.get(session.id) ?? new Set<string>()
+    if (offered.has(msg.senderJid)) return
+
+    const now = this.now()
+    const tz = this.resolveTz(msg.senderJid, msg.senderPn)
+    const detected = detectConcreteTime(msg.text, { now, tz })
+    if (!detected) return
+
+    offered.add(msg.senderJid)
+    this.rescheduleOffers.set(session.id, offered)
+    await this.messenger.sendText(
+      msg.groupJid,
+      STR.rescheduleOffer(formatGameTime(detected, this.defaultTz, now)),
+    )
+  }
+}

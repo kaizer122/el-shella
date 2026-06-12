@@ -1,0 +1,115 @@
+// Wires Baileys events into the engine: commands, poll votes, reactions.
+
+import type { WAMessage, WASocket } from 'baileys'
+import type { Store } from '../db/store.js'
+import type { PollOption } from '../engine/poll.js'
+import type { Bot, Logger } from '../engine/session.js'
+import { isGroupJid, norm } from './identity.js'
+import type { MessageStore } from './messageStore.js'
+import type { BaileysMessenger } from './messenger.js'
+import { decryptPollSelections } from './polls.js'
+
+export interface RouterDeps {
+  bot: Bot
+  store: Store
+  messages: MessageStore
+  messenger: BaileysMessenger
+  logger: Logger
+}
+
+const textOf = (m: WAMessage): string =>
+  m.message?.conversation ?? m.message?.extendedTextMessage?.text ?? ''
+
+export function registerHandlers(sock: WASocket, deps: RouterDeps): void {
+  const { bot, store, messages, messenger, logger } = deps
+
+  const selfJid = (): string => norm(sock.user?.lid) ?? norm(sock.user?.id) ?? ''
+
+  sock.ev.on('messages.upsert', async ({ messages: batch, type }) => {
+    messages.remember(batch)
+    if (type !== 'notify') return // ignore history replays on (re)connect
+    for (const m of batch) {
+      try {
+        await handleUpsert(m)
+      } catch (err) {
+        logger.error({ err, id: m.key?.id }, 'message handling failed')
+      }
+    }
+  })
+
+  async function handleUpsert(m: WAMessage): Promise<void> {
+    const groupJid = m.key.remoteJid
+    if (!isGroupJid(groupJid) || !m.message) return
+    // Skip what this process itself sent. The owner's phone also produces
+    // fromMe messages — those MUST be processed (the owner is a player).
+    if (m.key.id && messenger.sentIds.has(m.key.id)) return
+
+    const senderJid =
+      m.key.participant ?? (m.key.fromMe ? selfJid() : null) ?? m.key.remoteJid ?? ''
+
+    // Poll votes arrive via upsert as pollUpdateMessage (SPEC Appendix A).
+    const pollUpdate = m.message.pollUpdateMessage
+    if (pollUpdate) {
+      const pollMsgId = pollUpdate.pollCreationMessageKey?.id
+      if (!pollMsgId) return
+      const session = store.sessionByMessageId(pollMsgId)
+      if (!session || !session.pollEncKey || !session.pollOptions) return
+      const options: PollOption[] = JSON.parse(session.pollOptions)
+      const labels = await decryptPollSelections({
+        sock,
+        encKey: session.pollEncKey,
+        pollMsgId,
+        optionLabels: options.map((o) => o.label),
+        pollUpdate,
+        rawVoter: senderJid,
+      })
+      if (labels === null) {
+        logger.error({ pollMsgId, voter: senderJid }, 'poll vote did not decrypt — vote lost')
+        return
+      }
+      logger.info({ pollMsgId, voter: senderJid, labels }, 'poll vote')
+      await bot.handlePollVote({
+        messageId: pollMsgId,
+        voterJid: senderJid,
+        selectedLabels: labels,
+      })
+      return
+    }
+
+    const text = textOf(m)
+    if (!text) return
+    let senderPn: string | null = null
+    if (senderJid.endsWith('@lid')) {
+      try {
+        senderPn = (await sock.signalRepository?.lidMapping?.getPNForLID?.(senderJid)) ?? null
+      } catch {
+        // tz inference falls back to the default zone
+      }
+    }
+    await bot.handleMessage({ groupJid: groupJid as string, senderJid, senderPn, text })
+  }
+
+  // Reactions surface on a dedicated event in v7 (reactionMessage upserts are
+  // consumed by the library and never reach user code).
+  sock.ev.on('messages.reaction', async (events) => {
+    for (const { key, reaction } of events) {
+      try {
+        if (!isGroupJid(key.remoteJid) || !key.id) continue
+        const reactorJid =
+          reaction.key?.participant ??
+          (reaction.key?.fromMe ? selfJid() : null) ??
+          reaction.key?.remoteJid ??
+          ''
+        logger.info({ target: key.id, reactorJid, emoji: reaction.text }, 'reaction')
+        await bot.handleReaction({
+          groupJid: key.remoteJid as string,
+          targetMessageId: key.id,
+          reactorJid,
+          emoji: reaction.text ?? null,
+        })
+      } catch (err) {
+        logger.error({ err, target: key.id }, 'reaction handling failed')
+      }
+    }
+  })
+}
