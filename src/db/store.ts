@@ -194,6 +194,14 @@ export class Store {
     )
   }
 
+  /** All open polls, every group — restart catch-up sweep (quorum re-check). */
+  openPollSessions(): SessionRow[] {
+    return this.db
+      .prepare(`SELECT * FROM sessions WHERE status = 'open' AND mode = 'poll' ORDER BY id`)
+      .all()
+      .map((r) => toSession(r) as SessionRow)
+  }
+
   sessionByMessageId(messageId: string): SessionRow | undefined {
     return toSession(this.db.prepare('SELECT * FROM sessions WHERE message_id = ?').get(messageId))
   }

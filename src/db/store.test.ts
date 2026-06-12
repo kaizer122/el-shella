@@ -90,6 +90,30 @@ test('votes upsert per voter, clear resets all', () => {
   assert.equal(store.votes(s.id).length, 0)
 })
 
+test('openPollSessions lists open polls across groups, nothing else', () => {
+  const store = makeStore()
+  const poll1 = store.createSession({ ...baseSession, mode: 'poll', gameAt: null })
+  const poll2 = store.createSession({
+    ...baseSession,
+    groupJid: 'group2@g.us',
+    mode: 'poll',
+    gameAt: null,
+  })
+  store.createSession({ ...baseSession, groupJid: 'group3@g.us' }) // open rally
+  const lockedPoll = store.createSession({
+    ...baseSession,
+    groupJid: 'group4@g.us',
+    mode: 'poll',
+    gameAt: null,
+  })
+  store.updateSession(lockedPoll.id, { status: 'locked' })
+
+  assert.deepEqual(
+    store.openPollSessions().map((s) => s.id),
+    [poll1.id, poll2.id],
+  )
+})
+
 test('jobs: due selection, completion, cancellation', () => {
   const store = makeStore()
   const s = store.createSession(baseSession)

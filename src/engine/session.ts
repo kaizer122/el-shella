@@ -8,7 +8,7 @@ import type { JobRow, SessionRow, Store } from '../db/store.js'
 import { STR, sessionDesc } from '../strings.fr.js'
 import { formatClock, formatDeadline, formatGameTime, slotLabel } from './format.js'
 import { lobbyUrl, newLobbyId } from './lobby.js'
-import { type PollOption, pollResult } from './poll.js'
+import { type PollOption, type PollOutcome, type PollTallyEntry, pollResult } from './poll.js'
 import { emojiToRallyAction, hasQuorum, rallyTally } from './rally.js'
 import { defaultSlots, parseSlotToken } from './slots.js'
 import { detectConcreteTime, parseTimeExpression } from './time.js'
@@ -168,14 +168,34 @@ export class Bot {
     // are welcome (SPEC §4) and must get the pregame ping.
     if (session.status !== 'open' && session.status !== 'locked') return
     if (v.selectedLabels.length === 0) {
+      // A retraction only lowers counts — nothing to evaluate.
       this.store.deleteVote(session.id, v.voterJid)
-    } else {
-      this.store.setVote(
-        session.id,
-        v.voterJid,
-        JSON.stringify(v.selectedLabels),
-        this.now().getTime(),
-      )
+      return
+    }
+    this.store.setVote(
+      session.id,
+      v.voterJid,
+      JSON.stringify(v.selectedLabels),
+      this.now().getTime(),
+    )
+    if (session.status !== 'open') return
+    // SPEC §3: the poll locks the moment a slot reaches quorum — the
+    // announcement promises it ("je confirme … dès 4 joueurs").
+    const outcome = this.pollOutcome(session)
+    if (outcome.winner) await this.lockPoll(session, outcome.winner)
+  }
+
+  /** Catch-up sweep: lock any open poll whose quorum arrived while this
+   *  process was down (the vote rows exist but were never evaluated). */
+  async recheckOpenPolls(): Promise<void> {
+    const now = this.now().getTime()
+    for (const session of this.store.openPollSessions()) {
+      const outcome = this.pollOutcome(session)
+      // A quorum on a slot already in the past is the deadline job's call
+      // (stale-game handling) — never lock a game nobody can attend.
+      if (outcome.winner && outcome.winner.at > now) {
+        await this.lockPoll(session, outcome.winner)
+      }
     }
   }
 
@@ -434,32 +454,25 @@ export class Bot {
   }
 
   private async pollDeadlineJob(session: SessionRow): Promise<void> {
+    const now = this.now().getTime()
     const options: PollOption[] = JSON.parse(session.pollOptions ?? '[]')
-    const votes: Record<string, string[]> = {}
-    for (const row of this.store.votes(session.id)) {
-      try {
-        votes[row.voter] = JSON.parse(row.vote)
-      } catch {
-        // ignore malformed vote rows
-      }
+    // Downtime catch-up can run this job long after fire_at. Only slots
+    // people can still attend are eligible — runJob's stale-game guard never
+    // covers open polls (their gameAt is null), so the check lives here.
+    const live = options.filter((o) => o.at > now)
+    if (live.length === 0) {
+      // Every slot passed while the bot was down: close without zombie
+      // announcements (same spirit as runJob's stale-game guard).
+      this.store.cancelJobs(session.id)
+      this.store.updateSession(session.id, { status: 'closed' })
+      return
     }
-    const outcome = pollResult(options, votes, CONFIG.quorum)
+    const outcome = this.pollOutcome(session, live)
 
     if (outcome.winner) {
-      const winner = outcome.winner
-      this.store.cancelJobs(session.id)
-      this.store.updateSession(session.id, { status: 'locked', gameAt: winner.at })
-      this.store.addJob(session.id, 'pregame', winner.at - CONFIG.pregameBeforeMs)
-      await this.messenger.sendText(
-        session.groupJid,
-        STR.pollWinner(
-          winner.label,
-          winner.voters.length,
-          winner.voters.map(mentionTag),
-          session.gameType === 'online' && session.lobbyId ? lobbyUrl(session.lobbyId) : null,
-        ),
-        winner.voters,
-      )
+      // Race guard: a quorum whose vote was recorded but never evaluated
+      // (downtime, older build) still locks at the deadline.
+      await this.lockPoll(session, outcome.winner)
       return
     }
 
@@ -469,6 +482,43 @@ export class Bot {
       session.groupJid,
       STR.pollNoQuorum(outcome.best?.label ?? null, outcome.best?.voters.length ?? 0),
     )
+  }
+
+  private pollOutcome(session: SessionRow, options?: PollOption[]): PollOutcome {
+    const opts: PollOption[] = options ?? JSON.parse(session.pollOptions ?? '[]')
+    const votes: Record<string, string[]> = {}
+    for (const row of this.store.votes(session.id)) {
+      try {
+        votes[row.voter] = JSON.parse(row.vote)
+      } catch {
+        // ignore malformed vote rows
+      }
+    }
+    return pollResult(opts, votes, CONFIG.quorum)
+  }
+
+  private async lockPoll(session: SessionRow, winner: PollTallyEntry): Promise<void> {
+    // Re-read before committing: a vote replay, a concurrent sweep or a
+    // deadline tick may have locked/closed this session while another lock
+    // path was suspended in a send (same pattern as lockRally).
+    const fresh = this.store.getSession(session.id)
+    if (!fresh || fresh.status !== 'open') return
+    this.store.cancelJobs(fresh.id)
+    this.store.updateSession(fresh.id, { status: 'locked', gameAt: winner.at })
+    this.store.addJob(fresh.id, 'pregame', winner.at - CONFIG.pregameBeforeMs)
+    const sent = await this.messenger.sendText(
+      fresh.groupJid,
+      STR.pollWinner(
+        winner.label,
+        winner.voters.length,
+        winner.voters.map(mentionTag),
+        fresh.gameType === 'online' && fresh.lobbyId ? lobbyUrl(fresh.lobbyId) : null,
+      ),
+      winner.voters,
+    )
+    // The lock is committed either way (complete-first, no retry-spam); the
+    // pregame ping stays as the announcement of last resort.
+    if (!sent) this.log.error({ sessionId: fresh.id }, 'poll winner announcement failed to send')
   }
 
   private async nudge(session: SessionRow): Promise<void> {
