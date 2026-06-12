@@ -52,8 +52,9 @@ Both modes share one engine (session → vote → quorum → lock → confirm/lo
 ### Poll (`sondage`)
 - Multiple candidate slots: `!catan sondage mar20h mer21h sam15h`.
 - Votes via a **native WhatsApp poll** (multi-answer — tap every slot that works).
-- **Winner = most votes**; tie-break = **earliest slot that still meets quorum**.
-- If **no slot** meets quorum, bot reports the best and **does not lock**.
+- **Locks the moment a slot reaches quorum** (« je confirme dès 4 joueurs ») — first slot
+  to 4 wins; if one tap pushes several slots over at once, **most votes**, then **earliest**.
+- If **no slot** meets quorum by the deadline, bot reports the best and **does not lock**.
 - **Default slots** (bare `!catan sondage`): **today + upcoming weekdays (skip weekends)**
   × **19h00 / 19h30 / 20h00** (your usual 7:00 / 7:30 / 8:00 PM).
 
@@ -77,8 +78,12 @@ Both modes share one engine (session → vote → quorum → lock → confirm/lo
   to ~5 min out and the stalled-nudge is skipped.
 
 **Poll:**
-- **Deadline = 1 hour before the earliest candidate slot.** Locks the winner, which then
-  follows the normal pre-game reminder flow.
+- **Locks at quorum** (like a rally); the locked slot then follows the normal pre-game
+  reminder flow.
+- **Deadline = 1 hour before the earliest candidate slot:** if no slot reached quorum by
+  then, reports the best slot and closes. (Also a race guard: a quorum recorded but never
+  evaluated — downtime — still locks here, on the best slot **still in the future**; a poll
+  whose every slot passed while the bot was down closes quietly, no zombie announcement.)
 
 ---
 

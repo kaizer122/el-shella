@@ -17,12 +17,14 @@ class FakeMessenger implements Messenger {
   members: string[] = [ALICE, BOB, CAROL, DAVE, EVE]
   editResult = true
   pollFails = false
+  textFails = false
   /** When set, sendText awaits this gate (for re-entrancy tests). */
   sendGate: Promise<void> | null = null
   private n = 0
 
   async sendText(jid: string, text: string, mentions?: string[]) {
     if (this.sendGate) await this.sendGate
+    if (this.textFails) return null
     this.sent.push({ jid, text, mentions })
     return `m${++this.n}`
   }
@@ -50,17 +52,20 @@ function setup(startIso = T0) {
   let clock = new Date(startIso).getTime()
   const store = new Store(openDb(':memory:'))
   const messenger = new FakeMessenger()
+  const errors: unknown[] = []
   const bot = new Bot({
     store,
     messenger,
     defaultTz: 'Africa/Tunis',
     now: () => new Date(clock),
     rng: () => 0.42,
+    logger: { info: () => {}, warn: () => {}, error: (obj) => errors.push(obj) },
   })
   return {
     store,
     messenger,
     bot,
+    errors,
     setClock: (iso: string) => {
       clock = new Date(iso).getTime()
     },
@@ -405,27 +410,26 @@ test('poll: default slots are offered when none given', async () => {
   assert.equal(messenger.polls[0]?.optionLabels[0], 'ven 12/06 19h00')
 })
 
-test('poll: deadline locks the winner and schedules the pregame reminder', async () => {
-  const { bot, store, messenger, setClock } = setup()
+test('poll: the vote that reaches quorum locks immediately ("dès 4 joueurs")', async () => {
+  const { bot, store, messenger } = setup()
   await bot.handleMessage(msg('!catan enligne sondage mar20h mer21h'))
   const s = store.activeSession(G)
   assert.ok(s)
 
-  for (const voter of [ALICE, BOB, CAROL, DAVE]) {
+  for (const voter of [ALICE, BOB, CAROL]) {
     await bot.handlePollVote({
       messageId: 'poll1',
       voterJid: voter,
       selectedLabels: ['mar 16/06 20h00'],
     })
   }
+  assert.equal(store.getSession(s.id)?.status, 'open', '3 votes is below quorum')
+
   await bot.handlePollVote({
     messageId: 'poll1',
-    voterJid: EVE,
-    selectedLabels: ['mer 17/06 21h00'],
+    voterJid: DAVE,
+    selectedLabels: ['mar 16/06 20h00'],
   })
-
-  setClock('2026-06-16T18:00:01Z')
-  await bot.tick()
   const locked = store.getSession(s.id)
   assert.equal(locked?.status, 'locked')
   assert.equal(locked?.gameAt, new Date('2026-06-16T19:00:00Z').getTime())
@@ -433,11 +437,229 @@ test('poll: deadline locks the winner and schedules the pregame reminder', async
   assert.ok(winnerMsg?.text.includes('mar 16/06 20h00'))
   assert.ok(winnerMsg?.text.includes('colonist.io/#'))
   assert.deepEqual(winnerMsg?.mentions, [ALICE, BOB, CAROL, DAVE])
+  // deadline cancelled, only the pregame reminder remains
   const due = store.dueJobs(new Date('2026-06-16T18:50:00Z').getTime())
   assert.deepEqual(
     due.map((j) => j.type),
     ['pregame'],
   )
+})
+
+test('poll: one vote pushing two slots to quorum locks the earliest of the tie', async () => {
+  const { bot, store } = setup()
+  await bot.handleMessage(msg('!catan sondage mar20h mer21h'))
+  const s = store.activeSession(G)
+  assert.ok(s)
+
+  for (const voter of [ALICE, BOB, CAROL]) {
+    await bot.handlePollVote({
+      messageId: 'poll1',
+      voterJid: voter,
+      selectedLabels: ['mar 16/06 20h00', 'mer 17/06 21h00'],
+    })
+  }
+  await bot.handlePollVote({
+    messageId: 'poll1',
+    voterJid: DAVE,
+    selectedLabels: ['mar 16/06 20h00', 'mer 17/06 21h00'],
+  })
+  const locked = store.getSession(s.id)
+  assert.equal(locked?.status, 'locked')
+  assert.equal(locked?.gameAt, new Date('2026-06-16T19:00:00Z').getTime())
+})
+
+test('poll: deadline still locks a quorum that was never evaluated (race guard)', async () => {
+  // Votes written without going through handlePollVote — e.g. recorded by an
+  // older build, or a crash between setVote and the lock.
+  const { bot, store, messenger, setClock } = setup()
+  await bot.handleMessage(msg('!catan sondage mar20h mer21h'))
+  const s = store.activeSession(G)
+  assert.ok(s)
+  for (const voter of [ALICE, BOB, CAROL, DAVE]) {
+    store.setVote(s.id, voter, JSON.stringify(['mar 16/06 20h00']), Date.now())
+  }
+
+  setClock('2026-06-16T18:00:01Z')
+  await bot.tick()
+  assert.equal(store.getSession(s.id)?.status, 'locked')
+  assert.ok(messenger.lastText()?.text.includes('mar 16/06 20h00'))
+})
+
+test('recheckOpenPolls: locks an open poll already sitting at quorum (restart catch-up)', async () => {
+  const { bot, store, messenger } = setup()
+  await bot.handleMessage(msg('!catan sondage mar20h mer21h'))
+  const s = store.activeSession(G)
+  assert.ok(s)
+  for (const voter of [ALICE, BOB, CAROL, DAVE]) {
+    store.setVote(s.id, voter, JSON.stringify(['mar 16/06 20h00']), Date.now())
+  }
+
+  await bot.recheckOpenPolls()
+  const locked = store.getSession(s.id)
+  assert.equal(locked?.status, 'locked')
+  assert.equal(locked?.gameAt, new Date('2026-06-16T19:00:00Z').getTime())
+  assert.deepEqual(messenger.lastText()?.mentions, [ALICE, BOB, CAROL, DAVE])
+  const due = store.dueJobs(new Date('2026-06-16T18:50:00Z').getTime())
+  assert.deepEqual(
+    due.map((j) => j.type),
+    ['pregame'],
+  )
+})
+
+test('poll: a vote landing during the boot sweep cannot double-announce a second poll', async () => {
+  const { bot, store, messenger } = setup()
+  const G2 = 'shella2@g.us'
+  await bot.handleMessage(msg('!catan sondage mar20h mer21h'))
+  await bot.handleMessage({ groupJid: G2, senderJid: ALICE, text: '!catan sondage mar20h mer21h' })
+  const a = store.activeSession(G)
+  const b = store.activeSession(G2)
+  assert.ok(a && b)
+  // A already at quorum (unevaluated rows, as after an upgrade); B one short.
+  for (const voter of [ALICE, BOB, CAROL, DAVE]) {
+    store.setVote(a.id, voter, JSON.stringify(['mar 16/06 20h00']), Date.now())
+  }
+  for (const voter of [ALICE, BOB, CAROL]) {
+    store.setVote(b.id, voter, JSON.stringify(['mar 16/06 20h00']), Date.now())
+  }
+
+  let release = () => {}
+  messenger.sendGate = new Promise<void>((r) => {
+    release = r
+  })
+  const sweep = bot.recheckOpenPolls() // locks A, parks on A's announcement
+  const vote = bot.handlePollVote({
+    // B's 4th vote lands while the sweep is suspended — B locks itself
+    messageId: b.messageId as string,
+    voterJid: DAVE,
+    selectedLabels: ['mar 16/06 20h00'],
+  })
+  messenger.sendGate = null
+  release()
+  await Promise.all([sweep, vote])
+
+  // the resumed sweep still holds B's stale 'open' row — it must not re-lock
+  const winners = messenger.sent.filter((m) => m.jid === G2 && m.text.includes('🏆'))
+  assert.equal(winners.length, 1, 'exactly one confirmation for the second poll')
+})
+
+test('poll: boot tick after every slot passed closes the stale poll silently', async () => {
+  const { bot, store, messenger, setClock } = setup()
+  await bot.handleMessage(msg('!catan sondage mar20h mer21h'))
+  const s = store.activeSession(G)
+  assert.ok(s)
+  for (const voter of [ALICE, BOB, CAROL, DAVE]) {
+    store.setVote(s.id, voter, JSON.stringify(['mar 16/06 20h00']), Date.now())
+  }
+  const sentBefore = messenger.sent.length
+
+  setClock('2026-06-18T12:00:00Z') // downtime swallowed the deadline AND both slots
+  await bot.tick()
+  assert.equal(store.getSession(s.id)?.status, 'closed')
+  assert.equal(messenger.sent.length, sentBefore, 'no announcement for a game already past')
+})
+
+test('poll: downtime past the earliest slot locks a later slot that still has quorum', async () => {
+  const { bot, store, messenger, setClock } = setup()
+  await bot.handleMessage(msg('!catan sondage mar20h mer21h'))
+  const s = store.activeSession(G)
+  assert.ok(s)
+  for (const voter of [ALICE, BOB, CAROL, DAVE]) {
+    store.setVote(s.id, voter, JSON.stringify(['mar 16/06 20h00', 'mer 17/06 21h00']), Date.now())
+  }
+
+  setClock('2026-06-17T08:00:00Z') // mardi passed during downtime, mercredi still ahead
+  await bot.tick()
+  const after = store.getSession(s.id)
+  assert.equal(after?.status, 'locked')
+  assert.equal(after?.gameAt, new Date('2026-06-17T20:00:00Z').getTime())
+  assert.ok(messenger.lastText()?.text.includes('mer 17/06 21h00'))
+})
+
+test('poll: latecomers piling onto a losing slot after lock never re-lock or message', async () => {
+  const { bot, store, messenger } = setup()
+  await bot.handleMessage(msg('!catan sondage mar20h mer21h'))
+  const s = store.activeSession(G)
+  assert.ok(s)
+  for (const voter of [ALICE, BOB, CAROL, DAVE]) {
+    await bot.handlePollVote({
+      messageId: 'poll1',
+      voterJid: voter,
+      selectedLabels: ['mar 16/06 20h00'],
+    })
+  }
+  const sentAfterLock = messenger.sent.length
+  // five more humans tap mercredi — 5 > 4, but the decision is made
+  for (const late of [EVE, '600@lid', '700@lid', '800@lid', '900@lid']) {
+    await bot.handlePollVote({
+      messageId: 'poll1',
+      voterJid: late,
+      selectedLabels: ['mer 17/06 21h00'],
+    })
+  }
+  const after = store.getSession(s.id)
+  assert.equal(after?.status, 'locked')
+  assert.equal(after?.gameAt, new Date('2026-06-16T19:00:00Z').getTime(), 'mardi stays locked')
+  assert.equal(messenger.sent.length, sentAfterLock, 'no second announcement')
+})
+
+test('poll: full retraction deletes the vote silently; a re-vote still locks exactly once', async () => {
+  const { bot, store, messenger } = setup()
+  await bot.handleMessage(msg('!catan sondage mar20h mer21h'))
+  const s = store.activeSession(G)
+  assert.ok(s)
+  for (const voter of [ALICE, BOB, CAROL]) {
+    await bot.handlePollVote({
+      messageId: 'poll1',
+      voterJid: voter,
+      selectedLabels: ['mar 16/06 20h00'],
+    })
+  }
+  await bot.handlePollVote({ messageId: 'poll1', voterJid: CAROL, selectedLabels: [] })
+  assert.equal(store.votes(s.id).length, 2)
+  assert.equal(store.getSession(s.id)?.status, 'open')
+  await bot.handlePollVote({
+    messageId: 'poll1',
+    voterJid: CAROL,
+    selectedLabels: ['mar 16/06 20h00'],
+  })
+  await bot.handlePollVote({
+    messageId: 'poll1',
+    voterJid: DAVE,
+    selectedLabels: ['mar 16/06 20h00'],
+  })
+  assert.equal(store.getSession(s.id)?.status, 'locked')
+  assert.equal(messenger.sent.filter((m) => m.text.includes('🏆')).length, 1)
+})
+
+test('poll: a failed winner announcement is logged; the lock itself stands', async () => {
+  const { bot, store, messenger, errors } = setup()
+  await bot.handleMessage(msg('!catan sondage mar20h mer21h'))
+  const s = store.activeSession(G)
+  assert.ok(s)
+  messenger.textFails = true
+  for (const voter of [ALICE, BOB, CAROL, DAVE]) {
+    await bot.handlePollVote({
+      messageId: 'poll1',
+      voterJid: voter,
+      selectedLabels: ['mar 16/06 20h00'],
+    })
+  }
+  assert.equal(store.getSession(s.id)?.status, 'locked', 'state is the source of truth')
+  assert.equal(errors.length, 1)
+})
+
+test('recheckOpenPolls: a quorum on an already-past slot is left to the deadline job', async () => {
+  const { bot, store, setClock } = setup()
+  await bot.handleMessage(msg('!catan sondage mar20h mer21h'))
+  const s = store.activeSession(G)
+  assert.ok(s)
+  for (const voter of [ALICE, BOB, CAROL, DAVE]) {
+    store.setVote(s.id, voter, JSON.stringify(['mar 16/06 20h00']), Date.now())
+  }
+
+  setClock('2026-06-18T12:00:00Z') // both slots in the past
+  await bot.recheckOpenPolls()
+  assert.equal(store.getSession(s.id)?.status, 'open', 'no zombie lock for a past game')
 })
 
 test('poll: re-vote replaces the previous selection; no quorum → best reported, closed', async () => {
@@ -518,8 +740,9 @@ test('poll: late votes after lock are recorded for the pregame ping', async () =
       selectedLabels: ['mar 16/06 20h00'],
     })
   }
+  // already locked by Dave's vote; the deadline tick must stay a no-op
   setClock('2026-06-16T18:00:01Z')
-  await bot.tick() // locks Tuesday 20:00
+  await bot.tick()
   // Eve taps the winning slot AFTER the lock — everyone's welcome (SPEC §4)
   await bot.handlePollVote({
     messageId: 'poll1',
@@ -547,8 +770,9 @@ test('changer: refused while a poll is open, allowed once it locked (becomes a r
       selectedLabels: ['mar 16/06 20h00'],
     })
   }
+  // locked at the 4th vote; the deadline tick is a no-op
   setClock('2026-06-16T18:00:01Z')
-  await bot.tick() // locked Tuesday 20:00
+  await bot.tick()
 
   await bot.handleMessage(msg('!catan changer mercredi 21h', EVE))
   const after = store.getSession(s.id)

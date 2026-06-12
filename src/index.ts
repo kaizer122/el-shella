@@ -49,7 +49,14 @@ async function main(): Promise<void> {
     },
     onOpen: () => {
       if (!interval) interval = setInterval(tick, CONFIG.tickMs)
-      tick() // catch up on jobs that came due while offline
+      // Jobs first (a stale poll must close, not lock), then quorums that
+      // arrived while offline. Offline votes also replay as 'append' upserts,
+      // but those may have been consumed by an older build — the sweep is
+      // what makes the early lock retroactive.
+      bot
+        .tick()
+        .then(() => bot.recheckOpenPolls())
+        .catch((err) => logger.error({ err }, 'startup catch-up failed'))
     },
   })
 
