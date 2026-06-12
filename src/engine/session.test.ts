@@ -102,6 +102,19 @@ test('rally: creates session, auto-joins creator, schedules deadline+nudge', asy
   assert.ok(messenger.sent[0]?.text.includes('✅'))
 })
 
+test('local rally without venue defaults to L’Oasis coffee', async () => {
+  const { bot, store, messenger } = setup()
+  await bot.handleMessage(msg('!catan ce soir 20h'))
+  assert.equal(store.activeSession(G)?.venue, "L'Oasis coffee")
+  assert.ok(messenger.sent[0]?.text.includes("L'Oasis coffee"))
+})
+
+test('online rally gets no default venue (the game happens on colonist.io)', async () => {
+  const { bot, store } = setup()
+  await bot.handleMessage(msg('!catan enligne ce soir 20h'))
+  assert.equal(store.activeSession(G)?.venue, null)
+})
+
 test('rally: unparseable time → badTime, no session', async () => {
   const { bot, store, messenger } = setup()
   await bot.handleMessage(msg('!catan euh bientôt'))

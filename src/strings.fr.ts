@@ -112,7 +112,7 @@ export const STR = {
   // ── Aide ─────────────────────────────────────────────────────────────────
   help: () =>
     `🎲 *El-Shella — commandes*\n\n` +
-    `*!catan <heure> [@lieu]* — partie locale (ex: !catan ce soir 20h @chez Sami)\n` +
+    `*!catan <heure> [@lieu]* — partie locale (ex: !catan ce soir 20h @chez Sami ; sans @lieu : ${CONFIG.defaultVenue})\n` +
     `*!catan enligne <heure>* — partie en ligne (lien colonist.io)\n` +
     `*!catan sondage [créneaux…]* — sondage multi-créneaux (ex: !catan sondage mar20h mer21h)\n` +
     `*!catan enligne sondage [créneaux…]* — sondage pour une partie en ligne\n` +

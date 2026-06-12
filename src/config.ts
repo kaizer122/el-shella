@@ -32,6 +32,8 @@ export const CONFIG = {
   tickMs: 30_000,
   /** colonist.io room id prefix; total id must stay ≤ 10 chars (SPEC §2). */
   lobbyPrefix: 'els',
+  /** Default venue for LOCAL games when no @lieu is given; explicit @lieu overrides. */
+  defaultVenue: "L'Oasis coffee",
 } as const
 
 export const ENV = {

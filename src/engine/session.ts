@@ -225,12 +225,14 @@ export class Bot {
 
     await this.replaceActive(msg.groupJid)
 
+    // Local games have a house venue; online games happen on colonist.io.
+    const effectiveVenue = online ? venue : (venue ?? CONFIG.defaultVenue)
     const session = this.store.createSession({
       groupJid: msg.groupJid,
       mode: 'rally',
       gameType: online ? 'online' : 'local',
       gameAt: parsed.date.getTime(),
-      venue,
+      venue: effectiveVenue,
       creatorJid: msg.senderJid,
       createdAt: now.getTime(),
     })
@@ -242,7 +244,7 @@ export class Bot {
     this.store.addJob(session.id, 'deadline', timings.deadlineAt.getTime())
     if (timings.nudgeAt) this.store.addJob(session.id, 'nudge', timings.nudgeAt.getTime())
 
-    const text = this.rallyText(parsed.date, venue, online, [msg.senderJid])
+    const text = this.rallyText(parsed.date, effectiveVenue, online, [msg.senderJid])
     const messageId = await this.messenger.sendText(msg.groupJid, text, [msg.senderJid])
     if (messageId) this.store.updateSession(session.id, { messageId })
   }
